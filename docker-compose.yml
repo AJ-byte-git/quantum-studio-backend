@@ -1,0 +1,90 @@
+services:
+
+  postgres:
+    image: postgres:16
+    container_name: postgres
+    restart: always
+    environment:
+      POSTGRES_DB: keycloak
+      POSTGRES_USER: admin
+      POSTGRES_PASSWORD: admin
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+  redis:
+    image: redis:7
+    container_name: redis
+    restart: always
+    ports:
+      - "6379:6379"
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:24.0
+    container_name: keycloak
+    command: start-dev
+    restart: always
+    environment:
+      KC_DB: postgres
+      KC_DB_URL_HOST: postgres
+      KC_DB_URL_DATABASE: keycloak
+      KC_DB_USERNAME: admin
+      KC_DB_PASSWORD: admin
+      KEYCLOAK_ADMIN: admin
+      KEYCLOAK_ADMIN_PASSWORD: admin
+    ports:
+      - "8080:8080"
+    depends_on:
+      - postgres
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # Qiskit Runner — Circuit extraction service
+  #
+  # Profiles gate:
+  #   `profiles: [qiskit]` means `docker compose up` does NOT start this.
+  #   It must be started explicitly the FIRST time:
+  #
+  #     docker compose --profile qiskit up -d qiskit-runner
+  #
+  # Auto-restart on boot:
+  #   `restart: unless-stopped` means once the container has been started,
+  #   it will AUTOMATICALLY restart whenever Docker daemon starts
+  #   (e.g. `sudo systemctl start docker`).  It only stays stopped if you
+  #   manually run `docker stop qiskit-runner`.
+  #
+  # Rebuild after code changes:
+  #   docker compose --profile qiskit build qiskit-runner
+  #   docker compose --profile qiskit up -d qiskit-runner
+  # ─────────────────────────────────────────────────────────────────────────
+  qiskit-runner:
+    container_name: qiskit-runner
+    build:
+      context: ./qiskit-runner
+      dockerfile: Dockerfile
+    profiles:
+      - qiskit                    # only `docker compose --profile qiskit up` starts this
+    restart: unless-stopped       # auto-restarts with Docker daemon once started
+    ports:
+      - "5001:5001"
+    environment:
+      EXEC_TIMEOUT: "5"           # seconds per user code execution
+    # ── Resource limits ─────────────────────────────────────────────────────
+    # Prevents runaway user code from consuming all host resources.
+    deploy:
+      resources:
+        limits:
+          memory: 512M            # hard memory cap
+          cpus: "1.0"             # max 1 CPU core
+        reservations:
+          memory: 256M
+    # ── Security hardening ──────────────────────────────────────────────────
+    # Read-only root filesystem — only /tmp is writable (for Python bytecode)
+    read_only: true
+    tmpfs:
+      - /tmp:size=64M,noexec      # writable temp space, non-executable
+    security_opt:
+      - no-new-privileges:true    # prevent privilege escalation
+
+volumes:
+  postgres_data:

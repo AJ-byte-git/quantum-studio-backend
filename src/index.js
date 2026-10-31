@@ -1,0 +1,77 @@
+import 'dotenv/config';
+import express from "express";
+import cors from "cors";
+import { sessionMiddleware, keycloak, connectRedis } from "./config/keycloak.js";
+import { errorHandler, AppError } from "./middleware/errorHandler.js";
+import authRouter from "./routes/auth.js";
+import projectsRouter from "./routes/projects.js";
+import usersRouter from "./routes/users.js";
+
+import apiKeysRouter from "./routes/apiKeys.js";
+import analyticsRouter from "./routes/analytics.js";
+import practiceRouter from "./routes/practice.js";
+import progressRouter from "./routes/progress.js";
+import challengesRouter from "./routes/challenges.js";
+import aiRouter from './routes/ai.js';
+import circuitRouter from './routes/circuit.js';
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+// ── Core middleware ──
+app.use(cors({ origin: true, credentials: true }));
+app.use(express.json());
+
+// ── Boot sequence ──
+async function start() {
+  // 0. Validate Environment
+  const requiredEnv = ['KEYCLOAK_URL', 'KEYCLOAK_REALM', 'KEYCLOAK_CLIENT_ID', 'ENCRYPTION_KEY', 'REDIS_URL'];
+  const missing = requiredEnv.filter(k => !process.env[k]);
+  if (!process.env.DATABASE_URL && !process.env.DB_HOST) {
+    missing.push('DATABASE_URL or DB_HOST');
+  }
+  if (missing.length > 0) {
+    throw new Error(`Missing critical environment variables: ${missing.join(', ')}`);
+  }
+
+  // 1. Connect to Redis (sessions use it)
+  await connectRedis();
+
+  // 2. Session + Keycloak (must come before routes)
+  app.use(sessionMiddleware);
+  app.use(keycloak.middleware({ logout: '/api/auth/logout', admin: '/' }));
+
+  // ── Routes ──
+  app.get("/", (_req, res) => {
+    res.json({ message: "Quantum Studio Backend API is running", health: "/health" });
+  });
+
+  app.get("/health", (_req, res) => {
+    res.json({ status: "ok", timestamp: new Date().toISOString() });
+  });
+
+  app.use("/api/auth", authRouter);
+  app.use("/api/projects", projectsRouter);
+  app.use("/api/users", usersRouter);
+
+  app.use("/api/api-keys", apiKeysRouter);
+  app.use("/api/analytics", analyticsRouter);
+  app.use("/api/practice", practiceRouter);
+  app.use("/api/progress", progressRouter);
+  app.use("/api/challenges", challengesRouter);
+  app.use("/api/ai", aiRouter);
+  app.use("/api/circuit", circuitRouter);
+
+  // ── Global error handler ──
+  app.use(errorHandler);
+
+  app.listen(PORT, () => {
+    console.log(`[backend] Server running: http://localhost:${PORT}`);
+    console.log(`[backend] Keycloak: ${process.env.KEYCLOAK_URL} (Realm: ${process.env.KEYCLOAK_REALM})`);
+  });
+}
+
+start().catch((err) => {
+  console.error("[startup] Fatal error:", err.message);
+  process.exit(1);
+});

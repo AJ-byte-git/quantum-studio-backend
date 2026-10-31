@@ -1,0 +1,19 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# qiskit-runner – Python dependencies
+#
+# Pinned to minimum versions that provide the APIs we use.
+# The Docker image installs these at build time; users never touch this file.
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Quantum SDK – QuantumCircuit, qasm2.dumps, circuit introspection
+qiskit>=1.0.0
+
+# Aer simulator – split from core qiskit in v1.0; needed for user code that
+# uses `from qiskit_aer import Aer` or `from qiskit.providers.aer import Aer`
+qiskit-aer>=0.14.0
+
+# HTTP server – lightweight, production-ready with gunicorn
+flask>=3.0.0
+
+# WSGI server – runs Flask in production (multi-worker capable)
+gunicorn>=22.0.0
