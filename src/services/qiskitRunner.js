@@ -14,7 +14,8 @@ const QISKIT_RUNNER_URL = process.env.QISKIT_RUNNER_URL || 'http://localhost:500
  *   499 CLIENT_CLOSED       client disconnected; the error handler sends nothing
  *   502 RUNNER_UNAVAILABLE  runner unreachable (ECONNREFUSED, DNS, …)
  *   4xx (runner's status)   runner rejected the request; its `error` and `code` pass through
- *   502                     runner answered 5xx; its message (and code, if any) pass through
+ *   502 INTERNAL_ERROR      runner answered 5xx (its message passes through, and its code
+ *                           if it sent one) or returned a body that is not valid JSON
  *
  * @param {string} path   runner path, e.g. '/extract'
  * @param {object} payload JSON body
@@ -70,11 +71,11 @@ export async function callRunner(path, payload, { timeoutMs, res }) {
       if (resp.status >= 400 && resp.status < 500) {
         throw new AppError(message, resp.status, data?.code);
       }
-      throw new AppError(message, 502, data?.code);
+      throw new AppError(message, 502, data?.code ?? 'INTERNAL_ERROR');
     }
 
     if (data === null) {
-      throw new AppError('qiskit-runner returned an invalid response', 502);
+      throw new AppError('qiskit-runner returned an invalid response', 502, 'INTERNAL_ERROR');
     }
     return data;
   } finally {
