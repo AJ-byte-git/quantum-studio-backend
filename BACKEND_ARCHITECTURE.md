@@ -13,8 +13,8 @@ This document describes the architecture of the QUANTUM STUDIO Node.js/Express b
 - Error handling and resilience
 - Performance and optimization
 
-**Document Version**: 1.0  
-**Last Updated**: 2026-09-26
+**Document Version**: 2.0 (circuit endpoints `/api/circuit/*`, qiskit-runner sandbox)  
+**Last Updated**: 2026-11-07
 
 ---
 
@@ -35,14 +35,14 @@ This document describes the architecture of the QUANTUM STUDIO Node.js/Express b
 │    │                                                       │
 │    ├─ Middleware Stack                                   │
 │    │  ├─ CORS                                            │
-│    │  ├─ JSON Parser                                     │
+│    │  ├─ JSON Parser (1 MB on /api/circuit, else 100 KB) │
 │    │  ├─ Session Handler                                 │
 │    │  ├─ Keycloak Auth                                   │
 │    │  └─ Error Handler (global)                          │
 │    │                                                       │
 │    └─ Routes (mounted in order)                          │
 │       ├─ /api/auth/* (Auth routes)                       │
-│       ├─ /api/quantum/* (Circuit extraction)             │
+│       ├─ /api/circuit/* (Extract + analyze, rate-limited)│
 │       ├─ /api/ai/* (Chat)                                │
 │       ├─ /api/users/* (User management)                  │
 │       ├─ /api/api-keys/* (Key storage)                   │
@@ -55,12 +55,14 @@ This document describes the architecture of the QUANTUM STUDIO Node.js/Express b
 │                                                            │
 │  Services (Business Logic)                               │
 │    ├─ UserService (CRUD, sync)                           │
+│    ├─ qiskitRunner.callRunner (timeout, client abort)    │
 │    ├─ Encryption (AES-256-GCM)                           │
 │    └─ Route-specific services                            │
 │                                                            │
 │  Middleware (Cross-cutting concerns)                     │
 │    ├─ errorHandler (Global error catching)              │
 │    ├─ auth.js (Custom auth logic)                        │
+│    ├─ rateLimit.js (extract 300/min, analyze 30/min)     │
 │    └─ Other middleware                                   │
 │                                                            │
 └──────────────────────────────────────────────────────────┘
@@ -235,33 +237,62 @@ Frontend stores token in SecretStorage
 All subsequent requests include: Authorization: Bearer $TOKEN
 ```
 
-### Circuit Extraction (`/api/quantum/*`)
+### Circuit Endpoints (`/api/circuit/*`)
 
-**File**: `src/routes/circuit.js`
-
-```
-POST   /api/quantum/extract-circuit (protected)
-```
-
-**Flow**:
+**Files**: `src/routes/circuit.js`, `src/services/qiskitRunner.js`, `src/middleware/rateLimit.js`
+**Contract**: `docs/planning/UI_DESIGN_SPEC.md` §12 (copied in `docs/architecture/API_DOCUMENTATION.md`)
 
 ```
-Frontend sends: { code: '...' }
+POST   /api/circuit/extract       (protected, 300 req/min)   { code }
+POST   /api/circuit/simulate      (protected, 30 req/min*)   { code, circuit, shots = 1000, seed? }
+POST   /api/circuit/statevector   (protected, 30 req/min*)   { code, circuit }
+POST   /api/circuit/noise         (protected, 30 req/min*)   { code, circuit, model, p, shots = 1000, seed? }
+POST   /api/circuit/optimize      (protected, 30 req/min*)   { code, circuit, level = 2 }
+* the four analysis routes share one bucket
+```
+
+**Flow** (every route: `protect` → limiter → handler):
+
+```
+Extension sends { code, circuit?, …params } with Authorization: Bearer <JWT>
     ↓
-Backend validates code present
+keycloak-connect protect()          no/expired token → 403 "Access denied" (plain text)
     ↓
-Backend forwards to qiskit-runner (port 5000)
+express-rate-limit (key: Keycloak sub, fallback IP)   → 429 RATE_LIMITED + Retry-After
     ↓
-qiskit-runner executes Python code
-    ├─ Extract QuantumCircuit objects
-    ├─ Calculate metrics
-    └─ Return JSON
+Validation: code 1–100,000 code points, circuit ^[A-Za-z_][A-Za-z0-9_]*$,
+            shots 1–100,000, p 0–0.5, level 0–3, model ∈ 5 models, seed safe integer
+            → 400 VALIDATION_ERROR / 413 PAYLOAD_TOO_LARGE
     ↓
-Backend parses response
+callRunner(path, payload, { timeoutMs, res })
+    POST ${QISKIT_RUNNER_URL:-http://localhost:5001}/<op>
+    8 s for /extract, 25 s for analysis; aborted if the client disconnects
+    ├─ connection refused     → 502 RUNNER_UNAVAILABLE
+    ├─ runner 5xx             → 502 INTERNAL_ERROR (runner's message passes through)
+    ├─ invalid JSON body      → 502 INTERNAL_ERROR
+    ├─ no answer in time      → 504 RUNNER_TIMEOUT
+    └─ runner 4xx/422         → passed through with its code
     ↓
-Backend returns { success, circuits[], error }
-    ↓
-Frontend displays circuits
+200: /extract → { success, circuits, error };  analysis → { success, circuit, result, meta }
+```
+
+### qiskit-runner (`qiskit-runner/`, port 5001)
+
+| Module | Role |
+|--------|------|
+| `app.py` | Flask app served by gunicorn (`gthread`): `/health`, `/extract`, `/simulate`, `/statevector`, `/noise`, `/optimize`. Validates requests, runs the extractor/analyzer in a fresh Python subprocess (own process group, stripped env) with a timeout (`EXEC_TIMEOUT` 5 s for extract, `ANALYZE_TIMEOUT` 20 s for analysis; the whole group is killed on timeout), and maps error codes to HTTP statuses |
+| `sandbox.py` | Imported inside that subprocess: executes the user code in a fresh namespace, protects stdout at fd level so `print()` cannot corrupt the JSON, turns failures into error codes (with line numbers), finds circuits and computes stats |
+| `circuit_extractor.py` | `/extract`: `name, qasm, textDraw, num_qubits, num_gates, framework, depth, tCount, twoQubitGates, numClbits, unusedQubits, hasMeasurements, ops` per circuit, in definition order |
+| `circuit_analyzer.py` | Simulate (AerSimulator; `measure_all` on a copy if the circuit has no measurements), statevector (final measurements removed, ≤ 64 terms), noise (5 Aer noise models on the circuit transpiled to `rz, sx, x, cx` at level 0; Hellinger fidelity), optimize (preset pass manager, level 0 vs requested level) |
+
+Limits: `MAX_SIM_QUBITS` 20, `MAX_SV_QUBITS` 16, container memory 1 GB. Image `python:3.12.16-slim` with pinned `qiskit==2.6.2`, `qiskit-aer==0.18.2`, `flask==3.1.3`, `gunicorn==26.2.0`.
+
+Build and start (on the dev machine `docker compose build` hangs at pip, because PyPI times out over IPv4):
+
+```bash
+docker build --network host -t quantum-studio-backend-qiskit-runner ./qiskit-runner
+docker compose --profile qiskit up -d qiskit-runner
+curl -s localhost:5001/health     # {"python":"3.12.16","qiskit":"2.6.2","status":"ok"}
 ```
 
 ### AI Chat (`/api/ai/*`)
@@ -602,25 +633,18 @@ All Errors
 
 ### Global Error Handler
 
-```javascript
-// src/middleware/errorHandler.js
+`src/middleware/errorHandler.js`. `AppError(message, status, code?)` carries an optional machine-readable `code`.
 
-app.use((error, req, res, next) => {
-  // Extract code and message
-  const statusCode = error.statusCode || 500;
-  const message = error.message || 'Internal Server Error';
-  
-  // Log
-  console.error(`[${statusCode}] ${message}`, error);
-  
-  // Respond
-  res.status(statusCode).json({
-    status: statusCode,
-    message,
-    timestamp: new Date().toISOString()
-  });
-});
+```javascript
+// Response body
+{ "status": "fail" | "error",   // "fail" for 4xx, "error" for 5xx
+  "error": "Human-readable message",
+  "code": "CIRCUIT_NOT_FOUND" }  // only for AppErrors and body-parser errors
 ```
+
+- Body-parser errors on any route get codes too: too large → `413 PAYLOAD_TOO_LARGE`, malformed JSON → `400 VALIDATION_ERROR`.
+- Node system error codes (`ECONNREFUSED`, …) are never exposed as `code`.
+- A request whose client disconnected (`CLIENT_CLOSED`) gets no response and is not logged.
 
 ### Throwing Errors
 
@@ -639,6 +663,9 @@ if (!authorized) {
 if (validationFailed) {
   throw new AppError('Invalid input', 400);
 }
+
+// With a machine-readable code (spec §12.2)
+throw new AppError('Circuit "nope" not found.', 404, 'CIRCUIT_NOT_FOUND');
 
 // Generic error (will be 500)
 throw new Error('Database connection failed');
@@ -707,15 +734,11 @@ return user;
 
 ### Request Timeout
 
-Set timeouts on external service calls:
+Calls to qiskit-runner go through `callRunner()` (`src/services/qiskitRunner.js`): `fetch` with an `AbortController` that fires on `timeoutMs` (8 s extract, 25 s analysis) or when the client disconnects (`res.on('close')`).
 
-```javascript
-const response = await axios.post(
-  `${qiskitRunnerUrl}/extract-circuit`,
-  { code },
-  { timeout: 5000 }  // 5 second timeout
-);
-```
+### Rate Limiting
+
+`src/middleware/rateLimit.js`, `express-rate-limit` 7.5.0, in memory (single instance): `/extract` 300 requests/min; `/simulate`, `/statevector`, `/noise`, `/optimize` share 30 requests/min. Keyed by Keycloak `sub`, falling back to the client IP. Over the limit: `429 RATE_LIMITED` with `Retry-After`.
 
 ---
 
@@ -740,17 +763,18 @@ Frontend handles response
 ### qiskit-runner Integration
 
 ```
-Backend receives circuit extraction request
+Backend receives /api/circuit/<op>
     ↓
-Backend forwards to qiskit-runner:
-  POST http://qiskit-runner:5000/extract-circuit
+callRunner → POST http://localhost:5001/<op>   (QISKIT_RUNNER_URL)
     ↓
-qiskit-runner processes (isolated container)
+qiskit-runner runs the code in a sandboxed subprocess (isolated container)
     ↓
-Returns JSON with circuit metadata
+Returns JSON (metrics, counts, amplitudes, …) or { error, code }
     ↓
-Backend returns to frontend
+Backend returns it to the extension unchanged (errors in the common envelope)
 ```
+
+The runner is stateless: every request carries the full source and the circuit's variable name, and the runner re-executes it.
 
 ---
 
@@ -821,5 +845,5 @@ Caching:
 
 ---
 
-**Last Updated**: 2026-09-26  
+**Last Updated**: 2026-11-07  
 **Status**: Current
