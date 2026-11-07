@@ -15,7 +15,8 @@
 # ─────────────────────────────────────────────────────────────────────────────
 
 # ── Stage 1: base ─────────────────────────────────────────────────────────────
-FROM python:3.12-slim AS base
+# Pinned patch release (matches the verified image); bump deliberately.
+FROM python:3.12.16-slim AS base
 
 # Prevent Python from writing .pyc files and enable unbuffered stdout/stderr
 ENV PYTHONDONTWRITEBYTECODE=1 \
