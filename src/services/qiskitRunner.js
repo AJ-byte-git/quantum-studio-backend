@@ -1,0 +1,84 @@
+import { AppError } from '../middleware/errorHandler.js';
+
+const QISKIT_RUNNER_URL = process.env.QISKIT_RUNNER_URL || 'http://localhost:5001';
+
+/**
+ * POST `payload` to the qiskit-runner and return its parsed JSON.
+ *
+ * The call is aborted when `timeoutMs` passes or when the client disconnects
+ * (`res` closes before a response was written), so abandoned requests do not
+ * hold a backend connection.
+ *
+ * Errors (all AppError):
+ *   504 RUNNER_TIMEOUT      runner did not answer within timeoutMs
+ *   499 CLIENT_CLOSED       client disconnected; the error handler sends nothing
+ *   502 RUNNER_UNAVAILABLE  runner unreachable (ECONNREFUSED, DNS, …)
+ *   4xx (runner's status)   runner rejected the request; its `error` and `code` pass through
+ *   502                     runner answered 5xx; its message (and code, if any) pass through
+ *
+ * @param {string} path   runner path, e.g. '/extract'
+ * @param {object} payload JSON body
+ * @param {{ timeoutMs: number, res?: import('express').Response }} options
+ */
+export async function callRunner(path, payload, { timeoutMs, res }) {
+  const controller = new AbortController();
+  let abortReason = null;
+
+  const timer = setTimeout(() => {
+    abortReason ??= 'timeout';
+    controller.abort();
+  }, timeoutMs);
+
+  const onClose = () => {
+    if (!res.writableFinished) {
+      abortReason ??= 'client';
+      controller.abort();
+    }
+  };
+  res?.on('close', onClose);
+
+  const abortError = () =>
+    abortReason === 'client'
+      ? new AppError('Client closed request', 499, 'CLIENT_CLOSED')
+      : new AppError('qiskit-runner did not respond in time', 504, 'RUNNER_TIMEOUT');
+
+  try {
+    let resp;
+    try {
+      resp = await fetch(`${QISKIT_RUNNER_URL}${path}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+    } catch (err) {
+      if (abortReason) throw abortError();
+      console.error(`[qiskitRunner] ${path}: cannot reach qiskit-runner:`, err.cause?.code || err.message);
+      throw new AppError(
+        'qiskit-runner is not running. Start it with: docker compose --profile qiskit up -d qiskit-runner',
+        502,
+        'RUNNER_UNAVAILABLE',
+      );
+    }
+
+    // Reading the body can be aborted too, so re-check afterwards.
+    const data = await resp.json().catch(() => null);
+    if (abortReason) throw abortError();
+
+    if (!resp.ok) {
+      const message = data?.error || `qiskit-runner returned HTTP ${resp.status}`;
+      if (resp.status >= 400 && resp.status < 500) {
+        throw new AppError(message, resp.status, data?.code);
+      }
+      throw new AppError(message, 502, data?.code);
+    }
+
+    if (data === null) {
+      throw new AppError('qiskit-runner returned an invalid response', 502);
+    }
+    return data;
+  } finally {
+    clearTimeout(timer);
+    res?.off('close', onClose);
+  }
+}

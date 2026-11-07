@@ -1,32 +1,58 @@
 /**
- * Custom Error Class for application-level errors
+ * Custom Error Class for application-level errors.
+ *
+ * `code` is an optional machine-readable error code (e.g. 'CIRCUIT_NOT_FOUND',
+ * spec §12.2). Existing `new AppError(msg, status)` calls are unaffected.
  */
 export class AppError extends Error {
-  constructor(message, status = 500) {
+  constructor(message, status = 500, code = undefined) {
     super(message);
     this.status = status;
+    this.code = code;
     this.isOperational = true;
     Error.captureStackTrace(this, this.constructor);
   }
 }
 
 /**
+ * Machine-readable code for an error, or undefined.
+ * Only AppErrors and body-parser errors get one: Node system errors also carry
+ * a `code` ('ECONNREFUSED', …) that must not leak into the response.
+ */
+function errorCode(err) {
+  if (err instanceof AppError) return err.code;
+  if (err.type === 'entity.too.large') return 'PAYLOAD_TOO_LARGE';
+  if (err.type === 'entity.parse.failed') return 'VALIDATION_ERROR';
+  return undefined;
+}
+
+/**
  * Global Error Handling Middleware
+ * Body: { status: 'fail' | 'error', error: string, code?: string }
  */
 export const errorHandler = (err, req, res, next) => {
   const status = err.status || 500;
   const message = err.message || 'Internal server error';
+  const code = errorCode(err);
+
+  // The client went away: there is nobody to answer and nothing worth logging.
+  if (code === 'CLIENT_CLOSED') return;
 
   // Log the error for the developer
-  console.error(`[Error] ${req.method} ${req.url} — ${message}`);
+  console.error(`[Error] ${req.method} ${req.url} — ${message}${code ? ` (${code})` : ''}`);
   if (status === 500) {
     console.error(err.stack);
   }
 
-  res.status(status).json({
+  if (res.headersSent) return next(err);
+
+  const body = {
     status: status >= 500 ? 'error' : 'fail',
     error: message,
-  });
+  };
+  if (code) body.code = code;
+
+  res.status(status).json(body);
 };
 
 /**

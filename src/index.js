@@ -20,6 +20,9 @@ const PORT = process.env.PORT || 3000;
 
 // ── Core middleware ──
 app.use(cors({ origin: true, credentials: true }));
+// Circuit routes accept up to 100,000 characters of code (spec §12.8), which can
+// exceed the default 100kb once JSON-escaped. Must come before the global parser.
+app.use('/api/circuit', express.json({ limit: '1mb' }));
 app.use(express.json());
 
 // ── Boot sequence ──
