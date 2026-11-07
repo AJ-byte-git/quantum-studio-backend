@@ -39,7 +39,7 @@ services:
       - postgres
 
   # ─────────────────────────────────────────────────────────────────────────
-  # Qiskit Runner — Circuit extraction service
+  # Qiskit Runner — Circuit extraction and analysis service
   #
   # Profiles gate:
   #   `profiles: [qiskit]` means `docker compose up` does NOT start this.
@@ -68,13 +68,16 @@ services:
     ports:
       - "5001:5001"
     environment:
-      EXEC_TIMEOUT: "5"           # seconds per user code execution
+      EXEC_TIMEOUT: "5"           # seconds per user code execution (/extract)
+      ANALYZE_TIMEOUT: "20"       # seconds per analysis run (/simulate, /statevector, /noise, /optimize)
+      MAX_SIM_QUBITS: "20"        # qubit cap for /simulate and /noise
+      MAX_SV_QUBITS: "16"         # qubit cap for /statevector
     # ── Resource limits ─────────────────────────────────────────────────────
     # Prevents runaway user code from consuming all host resources.
     deploy:
       resources:
         limits:
-          memory: 512M            # hard memory cap
+          memory: 1G              # hard memory cap: up to 4 concurrent subprocesses each import Qiskit
           cpus: "1.0"             # max 1 CPU core
         reservations:
           memory: 256M

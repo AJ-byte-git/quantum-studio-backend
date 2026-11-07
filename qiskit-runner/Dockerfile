@@ -2,11 +2,12 @@
 # qiskit-runner — Dockerfile
 #
 # Lightweight Python container that:
-#   1. Receives user Python code via HTTP POST /extract
-#   2. Executes it in an isolated subprocess
-#   3. Walks each QuantumCircuit and converts it to:
-#      • OpenQASM 2.0 text (for copy-paste / fallback display)
-#      • quantum-viz.js JSON schema (for actual SVG rendering in the sidebar)
+#   1. Receives user Python code via HTTP POST (/extract, /simulate,
+#      /statevector, /noise, /optimize)
+#   2. Executes it in an isolated subprocess (sandbox.py)
+#   3. /extract: returns QASM, a text drawing and metrics per QuantumCircuit
+#      (circuit_extractor.py); analysis routes run Aer / quantum_info /
+#      transpiler operations on one circuit (circuit_analyzer.py)
 #   4. Returns structured JSON to the backend API
 #
 # Build:   docker compose build qiskit-runner
@@ -14,7 +15,8 @@
 # ─────────────────────────────────────────────────────────────────────────────
 
 # ── Stage 1: base ─────────────────────────────────────────────────────────────
-FROM python:3.12-slim AS base
+# Pinned patch release (matches the verified image); bump deliberately.
+FROM python:3.12.16-slim AS base
 
 # Prevent Python from writing .pyc files and enable unbuffered stdout/stderr
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -48,7 +50,7 @@ RUN groupadd --gid 1000 runner && \
 WORKDIR /app
 
 # Copy application code
-COPY circuit_extractor.py .
+COPY sandbox.py circuit_extractor.py circuit_analyzer.py ./
 COPY app.py .
 
 # Own everything by the non-root user
@@ -62,12 +64,15 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
 
 EXPOSE 5001
 
-# Run with gunicorn: 2 workers, 30s timeout per request
-# The timeout kills any request that takes > 30s (covers runaway user code)
+# Run with gunicorn: 2 workers x 2 threads (gthread). Analysis requests block a
+# thread for up to ANALYZE_TIMEOUT (20s); threads keep /extract responsive
+# meanwhile. The 60s worker timeout is a backstop above the subprocess timeouts.
 CMD ["gunicorn", \
      "--bind", "0.0.0.0:5001", \
+     "--worker-class", "gthread", \
      "--workers", "2", \
-     "--timeout", "30", \
+     "--threads", "2", \
+     "--timeout", "60", \
      "--access-logfile", "-", \
      "--error-logfile", "-", \
      "app:app"]
