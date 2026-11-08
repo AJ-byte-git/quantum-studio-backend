@@ -41,7 +41,8 @@ router.post('/', protect, async (req, res) => {
       .insert({
         keycloak_id,
         email,
-        display_name,
+        // users.display_name is NOT NULL
+        display_name: display_name || email || 'User',
         is_deleted: false
       })
       .onConflict('keycloak_id')

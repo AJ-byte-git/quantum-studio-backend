@@ -14,17 +14,20 @@ class UserService {
 
     const { sub, email, name, preferred_username } = kauthData;
 
+    // users.display_name is NOT NULL, so always fall back to something.
+    const displayName = name || preferred_username || email || 'User';
+
     const [user] = await db('users')
       .insert({
         keycloak_id: sub,
         email: email || preferred_username || '',
-        display_name: name || preferred_username || null,
+        display_name: displayName,
         is_deleted: false,
       })
       .onConflict('keycloak_id')
       .merge({
         email: email || preferred_username || '',
-        display_name: name || preferred_username || null,
+        display_name: displayName,
         updated_at: db.fn.now(),
       })
       .returning('*');
