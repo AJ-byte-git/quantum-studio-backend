@@ -82,6 +82,12 @@ services:
         limits:
           memory: 1G              # hard memory cap: one warm forkserver + up to 4 forked jobs (copy-on-write)
           cpus: "1.0"             # max 1 CPU core
+          # Processes + threads (the pids cgroup counts both); caps fork bombs in
+          # user code. This is Compose's pids_limit: with a deploy.resources block
+          # it must be set here. Measured 2026-11-08: idle 15, peak 67 under 4
+          # concurrent /noise (an Aer job runs nproc + 1 threads; 12 CPUs here).
+          # 256 = max(256, 2 x measured peak).
+          pids: 256
         reservations:
           memory: 256M
     # ── Security hardening ──────────────────────────────────────────────────

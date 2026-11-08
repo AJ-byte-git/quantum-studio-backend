@@ -288,7 +288,7 @@ callRunner(path, payload, { timeoutMs, res })
 | `circuit_extractor.py` | `/extract`: `name, qasm, textDraw, num_qubits, num_gates, framework, depth, tCount, twoQubitGates, numClbits, unusedQubits, hasMeasurements, ops` per circuit, in definition order |
 | `circuit_analyzer.py` | Simulate (AerSimulator; `measure_all` on a copy if the circuit has no measurements), statevector (final measurements removed, ≤ 64 terms), noise (5 Aer noise models on the circuit transpiled to `rz, sx, x, cx` at level 0; Hellinger fidelity), optimize (preset pass manager, level 0 vs requested level) |
 
-Limits (set in `docker-compose.yml`): `MAX_SIM_QUBITS` 20, `MAX_SV_QUBITS` 16, `MAX_CONCURRENT_JOBS` 4, `cpus` 1.0, memory 1 GB. Raising a qubit cap roughly doubles the memory needed per extra qubit. The runner is published on `127.0.0.1:5001` only. Image `python:3.12.16-slim` with pinned `qiskit==2.6.2`, `qiskit-aer==0.18.2`, `flask==3.1.3`, `gunicorn==26.2.0`.
+Limits (set in `docker-compose.yml`): `MAX_SIM_QUBITS` 20, `MAX_SV_QUBITS` 16, `MAX_CONCURRENT_JOBS` 4, `cpus` 1.0, memory 1 GB, `pids` 256 (processes + threads). Raising a qubit cap roughly doubles the memory needed per extra qubit. The runner is published on `127.0.0.1:5001` only. Image `python:3.12.16-slim` with pinned `qiskit==2.6.2`, `qiskit-aer==0.18.2`, `flask==3.1.3`, `gunicorn==26.2.0`.
 
 Build and start (on some networks `docker compose build` hangs at pip because PyPI times out over IPv4; building with host networking avoids it):
 
@@ -534,7 +534,8 @@ router.get('/protected-endpoint', protect, ensureUser, catchAsync(async (req, re
 ### Network Exposure and Secrets
 
 - **Everything binds to localhost.** `docker-compose.yml` publishes PostgreSQL (5432), Redis (6379), Keycloak (8080) and the qiskit-runner (5001) on `127.0.0.1` only, and the API listens on `HOST` (default `127.0.0.1`).
-- **The qiskit-runner executes arbitrary Python** and has no authentication. It is sandboxed (a fresh process per request in its own process group, read-only container filesystem, 1 CPU / 1 GB limits, `no-new-privileges`), but it must never be exposed to a network.
+- **The qiskit-runner executes arbitrary Python** and has no authentication. It is sandboxed (a fresh process per request in its own process group, read-only container filesystem, 1 CPU / 1 GB / 256 pids limits, `no-new-privileges`), but it must never be exposed to a network.
+- Never put secrets in the qiskit-runner environment. Job processes can read the forkserver's start-up environment via /proc.
 - Secrets live in `.env` (git-ignored; `.env.example` has placeholders only): `ENCRYPTION_KEY`, `SESSION_SECRET`, `KEYCLOAK_CLIENT_SECRET`, and the Postgres / Keycloak admin passwords read by `docker-compose.yml`. `SESSION_SECRET` is required: the API refuses to start without it (there is no built-in fallback).
 - The session cookie is `httpOnly` with `secure: false`, which is right for plain-HTTP localhost; set it to `true` behind HTTPS if the API is ever deployed beyond a single machine.
 - **CORS is off by default**, so browsers get no cross-origin access. The VS Code extension calls the API from Node (no `Origin` header) and login is a browser navigation, so neither needs it. To allow a browser app, set `CORS_ORIGINS` to a comma-separated allowlist (e.g. `http://localhost:5173`); only those origins are echoed back, with credentials allowed.
