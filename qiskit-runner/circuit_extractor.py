@@ -12,6 +12,8 @@ objects, and produces for each one:
 3. **Metrics** — spec §3 / §12.3 (depth, T count, 2-qubit gates, …).
 4. **Source lines** — ``lines``, the user-code line that produced each
    instruction (V2 spec §3; ``sandbox.instruction_lines``).
+5. **Drawing map** — ``drawingMap``, the characters of ``textDraw`` each
+   instruction occupies (V2 spec §5; ``drawing_map.py``).
 
 ``app.py`` calls ``run_extraction()`` inside a job process forked from the
 warm pool (``pool.py`` / ``job.py``). It can also be run standalone for
@@ -43,6 +45,10 @@ Output Schema
                 "lines":           [ { "line": int, "callLines": [int] } | null ],
                                                  # parallel to qc.data; callLines = every
                                                  # <user_code> frame, innermost first
+                "drawingMap":      [ { "index": int,
+                                       "spans": [ { "row", "colStart", "colEnd" } ] } ] | null
+                                                 # 0-based rows/columns of textDraw,
+                                                 # end-exclusive, in code points
             },
             ...
         ],
@@ -57,6 +63,7 @@ import sys
 
 from qiskit.qasm2 import dumps as qasm2_dumps
 
+from drawing_map import draw_with_map
 from sandbox import (
     SandboxError, circuit_stats, find_circuits, instruction_lines, protect_stdout, run_user_code,
 )
@@ -81,10 +88,8 @@ def extract_circuits(code: str) -> dict:
         except Exception:
             qasm_str = None
 
-        try:
-            text_draw = str(qc.draw(output="text"))
-        except Exception:
-            text_draw = None
+        # Same text as str(qc.draw(output="text")), plus where each instruction is in it.
+        text_draw, drawing_map = draw_with_map(qc)
 
         # Skip only if we couldn't produce any output at all
         if qasm_str is None and text_draw is None:
@@ -110,6 +115,7 @@ def extract_circuits(code: str) -> dict:
             "hasMeasurements": stats["hasMeasurements"],
             "ops":             stats["ops"],
             "lines":           lines,
+            "drawingMap":      drawing_map,
         })
 
     if not circuits:
