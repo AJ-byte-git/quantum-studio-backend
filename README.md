@@ -393,6 +393,8 @@ CPU, memory, qubit caps, runner timeouts and concurrency are set in `docker-comp
 
 `MAX_CONCURRENT_JOBS` (default `4`) is how many requests the runner executes at once. Qiskit is loaded once at start-up and each request runs in a fresh process forked from it. When every slot is busy, a request waits up to 2 seconds, then gets `503 RUNNER_BUSY` with `Retry-After: 1`; the extension treats that as a temporary error. More slots need more CPU and memory: raise `cpus` and `memory` with it.
 
+The container can run at most 256 processes and threads together (`pids` under `deploy.resources.limits`), which stops runaway process creation in user code. The limit counts threads, and each simulation uses about one thread per CPU core, so raise it if you raise `MAX_CONCURRENT_JOBS` or run on a machine with many cores.
+
 ---
 
 ## 🔒 Security notes
