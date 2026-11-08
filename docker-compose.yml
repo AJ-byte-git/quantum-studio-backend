@@ -74,12 +74,13 @@ services:
       ANALYZE_TIMEOUT: "20"       # seconds per analysis run (/simulate, /statevector, /noise, /optimize)
       MAX_SIM_QUBITS: "20"        # qubit cap for /simulate and /noise
       MAX_SV_QUBITS: "16"         # qubit cap for /statevector
+      MAX_CONCURRENT_JOBS: "4"    # jobs running at once; others wait up to 2s, then 503 RUNNER_BUSY
     # ── Resource limits ─────────────────────────────────────────────────────
     # Prevents runaway user code from consuming all host resources.
     deploy:
       resources:
         limits:
-          memory: 1G              # hard memory cap: up to 4 concurrent subprocesses each import Qiskit
+          memory: 1G              # hard memory cap: one warm forkserver + up to 4 forked jobs (copy-on-write)
           cpus: "1.0"             # max 1 CPU core
         reservations:
           memory: 256M

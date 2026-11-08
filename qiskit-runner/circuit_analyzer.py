@@ -2,11 +2,13 @@
 Quantum Circuit Analyzer
 ========================
 
-Runs one analysis operation on one circuit from the user's code. ``app.py``
-starts this script in a subprocess for ``/simulate``, ``/statevector``,
-``/noise`` and ``/optimize`` (spec §12.4–§12.7).
+Runs one analysis operation on one circuit from the user's code, for
+``/simulate``, ``/statevector``, ``/noise`` and ``/optimize`` (spec §12.4–§12.7).
+``app.py`` calls ``run_analysis(request)`` inside a job process forked from the
+warm pool (``pool.py`` / ``job.py``). It can also be run standalone for
+debugging, with the request on stdin and the result on stdout.
 
-stdin  (one JSON object)::
+request (a dict; one JSON object on stdin when standalone)::
 
     {
         "op":      "simulate" | "statevector" | "noise" | "optimize",
@@ -16,10 +18,10 @@ stdin  (one JSON object)::
         "limits":  { "maxSimQubits": 20, "maxSvQubits": 16 }
     }
 
-Limits arrive on stdin rather than through environment variables because
-``app.py`` starts this process with a stripped environment.
+Limits arrive in the request rather than through environment variables
+because the job process runs with a stripped environment.
 
-stdout (one JSON object)::
+result (a dict; one JSON object on stdout when standalone)::
 
     { "success": true,  "result": { ... } }
     { "success": false, "code": "<ERROR_CODE>", "error": "<message>" }
@@ -295,17 +297,30 @@ def analyze(request: dict) -> dict:
         raise SandboxError("UNSUPPORTED_CIRCUIT", f"{type(exc).__name__}: {exc}") from None
 
 
+def _internal_error(exc: Exception) -> dict:
+    return {"success": False, "code": "INTERNAL_ERROR",
+            "error": f"Analyzer error: {type(exc).__name__}: {exc}"}
+
+
+def run_analysis(request: dict) -> dict:
+    """One request dict in, one result dict out (the job-process entry point)."""
+    try:
+        return {"success": True, "result": analyze(request)}
+    except SandboxError as exc:
+        return {"success": False, "code": exc.code, "error": exc.message}
+    except Exception as exc:
+        return _internal_error(exc)
+
+
 def main():
     raw = sys.stdin.read()
     out = protect_stdout()
     try:
         request = json.loads(raw)
-        body = {"success": True, "result": analyze(request)}
-    except SandboxError as exc:
-        body = {"success": False, "code": exc.code, "error": exc.message}
     except Exception as exc:
-        body = {"success": False, "code": "INTERNAL_ERROR",
-                "error": f"Analyzer error: {type(exc).__name__}: {exc}"}
+        body = _internal_error(exc)
+    else:
+        body = run_analysis(request)
     out.write(json.dumps(body))
     out.flush()
     # Skip interpreter teardown: threads left behind by user code cannot hang us.

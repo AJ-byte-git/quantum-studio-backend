@@ -11,8 +11,9 @@ objects, and produces for each one:
    every circuit type including classical control flow.
 3. **Metrics** — spec §3 / §12.3 (depth, T count, 2-qubit gates, …).
 
-``app.py`` runs this script in a subprocess with the raw source on stdin.
-It can also be run standalone for debugging::
+``app.py`` calls ``run_extraction()`` inside a job process forked from the
+warm pool (``pool.py`` / ``job.py``). It can also be run standalone for
+debugging, with the raw source on stdin and the JSON on stdout::
 
     echo "from qiskit import QuantumCircuit; qc = QuantumCircuit(2); qc.h(0); qc.cx(0,1)" | python circuit_extractor.py
 
@@ -105,17 +106,22 @@ def extract_circuits(code: str) -> dict:
     return {"success": True, "circuits": circuits, "error": None}
 
 
+def run_extraction(code: str) -> dict:
+    """``extract_circuits()``, with a bug in the extractor itself reported as INTERNAL_ERROR."""
+    try:
+        return extract_circuits(code)
+    except Exception as exc:  # a bug in the extractor, not in the user code
+        return _failure("INTERNAL_ERROR", f"Extractor error: {type(exc).__name__}: {exc}")
+
+
 # ─────────────────────────────────────────────────────────────────────────────
-# Entry point: raw source on stdin, JSON on stdout
+# Standalone entry point (debugging): raw source on stdin, JSON on stdout
 # ─────────────────────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
     source_code = sys.stdin.read()
     out = protect_stdout()
-    try:
-        result = extract_circuits(source_code)
-    except Exception as exc:  # a bug in the extractor, not in the user code
-        result = _failure("INTERNAL_ERROR", f"Extractor error: {type(exc).__name__}: {exc}")
+    result = run_extraction(source_code)
     out.write(json.dumps(result, indent=2))
     out.flush()
     # os._exit skips interpreter teardown, so threads or atexit hooks left
