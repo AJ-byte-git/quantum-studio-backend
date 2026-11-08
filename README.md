@@ -57,7 +57,7 @@ The backend coordinates between:
 
 ### Circuit Extraction
 - Proxy endpoints to the qiskit-runner container (Qiskit 2.6.2 / Aer 0.18.2, pinned)
-- `extract`: per-circuit metadata (qubits, gates, depth, QASM, text drawing, ...)
+- `extract`: per-circuit metadata (qubits, gates, depth, QASM, text drawing, ...), plus the source line of each instruction and where each one sits in the text drawing
 - Analysis: `simulate`, `statevector`, `noise` and `optimize`
 - Per-user rate limits, structured error codes, timeouts for invalid code and slow runs
 
