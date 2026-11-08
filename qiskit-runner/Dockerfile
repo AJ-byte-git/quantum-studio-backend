@@ -51,8 +51,15 @@ RUN groupadd --gid 1000 runner && \
 WORKDIR /app
 
 # Copy application code
-COPY sandbox.py circuit_extractor.py circuit_analyzer.py job.py pool.py ./
+COPY sandbox.py circuit_extractor.py circuit_analyzer.py drawing_map.py job.py pool.py ./
 COPY app.py .
+
+# Byte-compile the runner's modules now. Each job process imports the
+# extractor/analyzer modules itself, and with the read-only filesystem and
+# PYTHONDONTWRITEBYTECODE nothing caches their bytecode, so every request would
+# compile them from source again (~4.5 ms with the V2 line mapping). Python
+# still reads these .pyc files.
+RUN python -m compileall -q /app
 
 # Own everything by the non-root user
 RUN chown -R runner:runner /app

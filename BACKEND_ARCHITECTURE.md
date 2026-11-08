@@ -13,7 +13,7 @@ This document describes the architecture of the QUANTUM STUDIO Node.js/Express b
 - Error handling and resilience
 - Performance and optimization
 
-**Document Version**: 2.1 (circuit endpoints `/api/circuit/*`, qiskit-runner sandbox, self-host setup)  
+**Document Version**: 2.2 (circuit endpoints `/api/circuit/*`, qiskit-runner sandbox, self-host setup, source lines + drawing map on `/extract`)  
 **Last Updated**: 2026-11-08
 
 For installing and running the backend, see [README.md](README.md). Variables are listed in `.env.example`.
@@ -284,8 +284,9 @@ callRunner(path, payload, { timeoutMs, res })
 | `app.py` | Flask app served by gunicorn (`gthread`): `/health`, `/extract`, `/simulate`, `/statevector`, `/noise`, `/optimize`. Validates requests, runs each one as a job in the warm pool with a timeout (`EXEC_TIMEOUT` 5 s for extract, `ANALYZE_TIMEOUT` 20 s for analysis), and maps the outcome to an HTTP status and error code |
 | `pool.py` | The warm pool (execution model below): forkserver with Qiskit preloaded, one fresh process per job, job slots (`MAX_CONCURRENT_JOBS`), timeout and process-group kill, self-healing, `/health` pool info |
 | `job.py` | Runs inside each job process: own session, stripped environment, not dumpable, fd-level output isolation, then the extractor or analyzer; sends one JSON result frame back through a pipe |
-| `sandbox.py` | Imported inside the job process: executes the user code in a fresh namespace, keeps user output away from the result channel at fd level, turns failures into error codes (with line numbers), finds circuits and computes stats |
-| `circuit_extractor.py` | `/extract`: `name, qasm, textDraw, num_qubits, num_gates, framework, depth, tCount, twoQubitGates, numClbits, unusedQubits, hasMeasurements, ops` per circuit, in definition order |
+| `sandbox.py` | Imported inside the job process: executes the user code in a fresh namespace, keeps user output away from the result channel at fd level, turns failures into error codes (with line numbers), finds circuits and computes stats. For `/extract` it also records the source line of every instruction (`lines`, below) |
+| `circuit_extractor.py` | `/extract`: `name, qasm, textDraw, num_qubits, num_gates, framework, depth, tCount, twoQubitGates, numClbits, unusedQubits, hasMeasurements, ops, lines, drawingMap` per circuit, in definition order |
+| `drawing_map.py` | `/extract`: `textDraw` plus `drawingMap`, the characters of the drawing each instruction occupies (below) |
 | `circuit_analyzer.py` | Simulate (AerSimulator; `measure_all` on a copy if the circuit has no measurements), statevector (final measurements removed, ≤ 64 terms), noise (5 Aer noise models on the circuit transpiled to `rz, sx, x, cx` at level 0; Hellinger fidelity), optimize (preset pass manager, level 0 vs requested level) |
 
 Limits (set in `docker-compose.yml`): `MAX_SIM_QUBITS` 20, `MAX_SV_QUBITS` 16, `MAX_CONCURRENT_JOBS` 4, `cpus` 1.0, memory 1 GB, `pids` 256 (processes + threads). Raising a qubit cap roughly doubles the memory needed per extra qubit. The runner is published on `127.0.0.1:5001` only. Image `python:3.12.16-slim` with pinned `qiskit==2.6.2`, `qiskit-aer==0.18.2`, `flask==3.1.3`, `gunicorn==26.2.0`.
@@ -315,6 +316,35 @@ Importing Qiskit takes about a second, so the runner does it once instead of in 
 - **`/health` → `pool`**: `ready` (forkserver running and its preload verified), `preloaded` (the modules the forkserver actually imported), `inFlight` (jobs running now), `max` (`MAX_CONCURRENT_JOBS`).
 
 Measured on the Bell circuit (1 CPU, 2026-11-08): `/extract` p50 15 ms (was 785 ms with a subprocess per request), `/simulate` 1000 shots p50 171 ms (was 900 ms), idle container memory 111 MiB (was 197 MiB), peak under 4 concurrent `/noise` 178 MiB (was 452 MiB).
+
+The image byte-compiles the runner's modules at build time (`python -m compileall /app`). Every job process imports the extractor or analyzer itself, and with the read-only filesystem and `PYTHONDONTWRITEBYTECODE` nothing would cache their bytecode, so each request would compile them from source again.
+
+#### Source lines and drawing map (`/extract`: `lines`, `drawingMap`)
+
+Two additive fields per circuit let the extension link editor lines and Canvas gates both ways.
+
+**`lines`**: an array parallel to `qc.data`, one entry per instruction: `{ "line": 7, "callLines": [7, 12] }`, or `null` when the origin is unknown (the whole field is `null` only if the runner hit an internal error). Lines are 1-based lines of the submitted code. `line` is the innermost `<user_code>` frame when the instruction was added; `callLines` lists every `<user_code>` frame, innermost first (so `callLines[0] == line`; for a gate inside a helper function, the call sites follow). Longer chains keep the innermost and outermost 8.
+
+How it is recorded (`sandbox.install_line_tracking()`, called by `run_user_code(code, track_lines=True)` inside the job process only, so it never leaks into another request): in Qiskit 2.6.2 every gate method, `append()`, `measure`/`barrier`/`reset` and the control-flow methods end in `QuantumCircuit._append`, and `compose()` of a circuit copies in bulk through `_OuterCircuitScopeInterface.extend`. Both are wrapped (call the original, then note the line) in a side table keyed by circuit `id()` and checked by weakref; nothing is added to the circuits. Rules:
+
+| Code | `line` of the resulting instructions |
+|------|--------------------------------------|
+| `qc.h(0)` | that line |
+| A `for` loop adding gates | the line inside the loop, shared by all of them |
+| A helper function called twice | the line inside the helper; `callLines` adds each call site |
+| `qc.compose(sub, …)` / `qc.append(sub.to_gate(), …)` | the compose/append line (all composed instructions share it) |
+| `compose(…, front=True)` | the new instructions take the compose line; the existing ones keep theirs |
+| `QFT(4)` and other library circuits | the line that built the circuit, also when Qiskit builds it lazily later (`BlueprintCircuit._build`) |
+| `with qc.if_test(…)` / `for_loop` / `while_loop` / `switch` / `box` (+ `else_`) | the whole block is one instruction of the outer circuit, at its `with qc.…` line |
+| `qc.copy()`, `copy.deepcopy(qc)`, `qc.compose(…)` returning a new circuit | the copy keeps the original's lines |
+| `transpile(qc)`, `qc.decompose()`, `qc.inverse()`, Rust-built library functions (`real_amplitudes`, …) | every instruction takes the line of that call |
+| Edits through `qc.data` (`insert`, item assignment, `qc.data = …`) | re-aligned with the data; instructions that cannot be matched are `null` |
+
+**`drawingMap`**: `[{ "index": 3, "spans": [{ "row": 2, "colStart": 11, "colEnd": 16 }, …] }, …]`: instruction `index` (into `qc.data` and `lines`) occupies those characters of `textDraw`. `row` is a 0-based line of `textDraw.split("\n")`; `colStart`/`colEnd` are 0-based, end-exclusive offsets in code points (JavaScript readers index `Array.from(row)`, not UTF-16 units). `textDraw` is unchanged (still Qiskit's default text drawing, folded at 80 columns); the map follows the fold groups. Spans cover what the gate draws: boxes, control dots, connectors on the wires it crosses, measurement arrows; a control-flow block owns its boxes and the gates of its body. Vertically adjacent gates can share a border row, so spans of different instructions may overlap. Instructions that are not drawn (no qubits) have no entry. `drawingMap` is `null` when the drawing failed or any internal check failed; the runner never returns a map it could not verify.
+
+How it is built (`drawing_map.draw_with_map()`): the `TextDrawing` instance that `qc.draw(output="text")` returns gets observing wrappers on `_node_to_gate` / `add_control_flow` (which elements each node created), `draw_wires` (the wires of each fold group) and `should_compress` (which wire boundaries share a row); then it is rendered once, exactly as before. Columns are the summed layer widths, rows follow from the compression decisions, and the drawer's nodes are matched to `qc.data` per qubit in order, checked by name, qubits and clbits. Verified on 6,700 random circuits (each instruction's unique label must lie inside its own spans and no other's), 4,500 of them folded.
+
+Cost (1 CPU, old and new image side by side, p50 of 20 sequential requests after 1 warm-up, 3 runs): Bell 16.4 → 15.3 ms (the instrumentation itself costs about 0.4 ms; the build-time bytecode more than offsets it), a 200-gate circuit 34.5 → 36.6 ms (+6%: the span work, and a response about twice as large). `/simulate` is unchanged (the analysis routes do not track lines).
 
 ### AI Chat (`/api/ai/*`)
 
