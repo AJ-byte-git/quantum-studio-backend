@@ -2,13 +2,16 @@
  * Custom Error Class for application-level errors.
  *
  * `code` is an optional machine-readable error code (e.g. 'CIRCUIT_NOT_FOUND',
- * spec §12.2). Existing `new AppError(msg, status)` calls are unaffected.
+ * spec §12.2). `headers` are optional response headers the error handler sets
+ * (e.g. `{ 'Retry-After': '1' }`). Existing `new AppError(msg, status)` calls
+ * are unaffected.
  */
 export class AppError extends Error {
-  constructor(message, status = 500, code = undefined) {
+  constructor(message, status = 500, code = undefined, headers = undefined) {
     super(message);
     this.status = status;
     this.code = code;
+    this.headers = headers;
     this.isOperational = true;
     Error.captureStackTrace(this, this.constructor);
   }
@@ -45,6 +48,8 @@ export const errorHandler = (err, req, res, next) => {
   }
 
   if (res.headersSent) return next(err);
+
+  if (err instanceof AppError && err.headers) res.set(err.headers);
 
   const body = {
     status: status >= 500 ? 'error' : 'fail',

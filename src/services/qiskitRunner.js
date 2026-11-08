@@ -14,8 +14,10 @@ const QISKIT_RUNNER_URL = process.env.QISKIT_RUNNER_URL || 'http://localhost:500
  *   499 CLIENT_CLOSED       client disconnected; the error handler sends nothing
  *   502 RUNNER_UNAVAILABLE  runner unreachable (ECONNREFUSED, DNS, …)
  *   4xx (runner's status)   runner rejected the request; its `error` and `code` pass through
- *   502 INTERNAL_ERROR      runner answered 5xx (its message passes through, and its code
- *                           if it sent one) or returned a body that is not valid JSON
+ *   503 RUNNER_BUSY         every runner job slot stayed busy (transient); the runner's
+ *                           Retry-After header passes through
+ *   502 INTERNAL_ERROR      runner answered any other 5xx (its message passes through, and
+ *                           its code if it sent one) or returned a body that is not valid JSON
  *
  * @param {string} path   runner path, e.g. '/extract'
  * @param {object} payload JSON body
@@ -70,6 +72,10 @@ export async function callRunner(path, payload, { timeoutMs, res }) {
       const message = data?.error || `qiskit-runner returned HTTP ${resp.status}`;
       if (resp.status >= 400 && resp.status < 500) {
         throw new AppError(message, resp.status, data?.code);
+      }
+      if (resp.status === 503 && data?.code === 'RUNNER_BUSY') {
+        const retryAfter = resp.headers.get('retry-after') || '1';
+        throw new AppError(message, 503, 'RUNNER_BUSY', { 'Retry-After': retryAfter });
       }
       throw new AppError(message, 502, data?.code ?? 'INTERNAL_ERROR');
     }
