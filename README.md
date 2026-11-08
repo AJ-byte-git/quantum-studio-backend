@@ -4,24 +4,24 @@ Backend API for the Quantum Studio VS Code extension. A Node.js/Express server t
 
 **Status**: Active Development  
 **Latest Version**: 1.0.0  
-**Node.js**: 18 LTS or later  
-**Database**: PostgreSQL 12+  
-**Cache**: Redis 7+
+**Node.js**: 20 LTS or later  
+**Database**: PostgreSQL 16 (Docker)  
+**Cache**: Redis 7 (Docker)
 
 ---
 
 ## 📋 Table of Contents
 
-1. [Overview](#overview)
-2. [Features](#features)
-3. [Architecture](#architecture)
-4. [Getting Started](#getting-started)
-5. [Development](#development)
-6. [API Endpoints](#api-endpoints)
-7. [Database](#database)
-8. [Configuration](#configuration)
-9. [Deployment](#deployment)
-10. [Troubleshooting](#troubleshooting)
+1. [Overview](#-overview)
+2. [Features](#-features)
+3. [Architecture](#-architecture)
+4. [Getting Started](#-getting-started)
+5. [Development](#-development)
+6. [API Endpoints](#-api-endpoints)
+7. [Database](#-database)
+8. [Configuration](#-configuration)
+9. [Security notes](#-security-notes)
+10. [Troubleshooting](#-troubleshooting)
 
 ---
 
@@ -53,13 +53,13 @@ The backend coordinates between:
 - OpenID Connect (OIDC) via Keycloak
 - JWT bearer token validation on protected routes
 - Session management with Redis
-- Secure token storage and refresh handling
+- The VS Code extension keeps the token in VS Code's SecretStorage; sign in again when it expires
 
 ### Circuit Extraction
-- Proxy endpoint to qiskit-runner container
-- Supports Qiskit 1.0+ circuits
-- Extracts metadata: qubit count, gate count, QASM representation
-- Error handling for invalid code, timeouts, missing dependencies
+- Proxy endpoints to the qiskit-runner container (Qiskit 2.6.2 / Aer 0.18.2, pinned)
+- `extract`: per-circuit metadata (qubits, gates, depth, QASM, text drawing, ...)
+- Analysis: `simulate`, `statevector`, `noise` and `optimize`
+- Per-user rate limits, structured error codes, timeouts for invalid code and slow runs
 
 ### AI Chat Integration
 - Context-aware Gemini chat proxy
@@ -120,89 +120,115 @@ Keycloak    PostgreSQL         Redis        qiskit-runner
 
 ## 🚀 Getting Started
 
-### Prerequisites
+Follow these steps in order on a fresh clone. Everything runs on your own machine and binds to `127.0.0.1` only.
 
-- **Node.js**: 18 LTS or later
-- **npm**: 9.0+
-- **PostgreSQL**: 12 or later
-- **Redis**: 7 or later
-- **Docker** (optional, for qiskit-runner)
-- **Keycloak**: 20+
+### 1. Prerequisites
 
-### Installation
+- **Git**
+- **Docker** with **Compose v2** (`docker compose version` must work). Docker runs PostgreSQL, Redis, Keycloak and the Qiskit runner.
+- **Node.js 20 LTS or newer** (`node --version`) with npm. The API itself runs on the host, not in Docker.
+- `openssl` (to generate secrets; any 64-hex-character random string works instead).
 
-#### 1. Clone Repository
+### 2. Clone
 
 ```bash
-git clone https://github.com/your-org/quantum-studio-backend.git
+git clone https://github.com/AJ-byte-git/quantum-studio-backend.git
 cd quantum-studio-backend
 ```
 
-#### 2. Install Dependencies
+### 3. Create `.env` and generate secrets
+
+```bash
+cp .env.example .env
+```
+
+Open `.env` and replace every `change-me`:
+
+| Variable | How to fill it |
+|----------|----------------|
+| `ENCRYPTION_KEY` | `openssl rand -hex 32`. Must be exactly **64 hex characters**; with any other length, saving an AI API key fails. Keep a backup: without it, stored AI API keys can't be decrypted. |
+| `SESSION_SECRET` | `openssl rand -hex 32` |
+| `POSTGRES_PASSWORD` and `DB_PASSWORD` | Pick one password and use it in **both** (they must match). |
+| `KEYCLOAK_ADMIN_PASSWORD` | Password for the Keycloak admin console. |
+| `KEYCLOAK_CLIENT_SECRET` | Leave as is for now. You copy it from Keycloak in step 7. |
+
+**Already have a Postgres volume from an earlier version?** Keep `POSTGRES_PASSWORD` and `DB_PASSWORD` at the password it was created with (formerly `admin`); a new password only applies to a fresh volume (see [Security notes](#-security-notes)).
+
+Everything else already has a working default (`DB_NAME=project_ext`, hosts `127.0.0.1`, ports, `KEYCLOAK_REALM=quantumstudio`). `.env` is git-ignored; never commit it.
+
+### 4. Start the services
+
+```bash
+docker compose up -d
+```
+
+This starts PostgreSQL (`:5432`), Redis (`:6379`) and Keycloak (`:8080`). Keycloak takes about a minute on its first start.
+
+Then build and start the Qiskit runner (`:5001`). It is behind a Compose profile, so the command above doesn't start it:
+
+```bash
+docker compose --profile qiskit up -d qiskit-runner
+```
+
+The first run builds the image, which downloads Qiskit and takes a few minutes. If the build hangs at `pip install`, see [Troubleshooting](#-troubleshooting).
+
+### 5. Database init
+
+PostgreSQL starts with a database named `keycloak`. The API needs a second one, `project_ext`.
+
+- **Fresh install (first `docker compose up`)**: nothing to do. `db/init/01-create-app-db.sql` creates `project_ext` automatically.
+- **Existing install** (the Postgres data volume already existed before you pulled this change): the Postgres image runs init scripts **only when the data volume is first created**, so create the database once by hand:
+
+  ```bash
+  docker exec -i postgres psql -U admin -d keycloak -c "CREATE DATABASE project_ext;"
+  ```
+
+  Use your `POSTGRES_USER` instead of `admin` if you changed it. If the database already exists, this prints `ERROR: database "project_ext" already exists`. That is harmless; carry on.
+
+### 6. Install dependencies and run migrations
 
 ```bash
 npm install
-```
-
-#### 3. Configure Environment
-
-Create `.env` file:
-
-```bash
-# Server
-PORT=3000
-NODE_ENV=development
-
-# Database
-DATABASE_URL=postgresql://user:password@localhost:5432/quantumstudio
-# Or individual components:
-DB_HOST=localhost
-DB_USER=quantumstudio
-DB_PASSWORD=dev_password
-DB_NAME=quantumstudio
-DB_PORT=5432
-
-# Redis
-REDIS_URL=redis://localhost:6379
-
-# Keycloak
-KEYCLOAK_URL=http://localhost:8080/auth
-KEYCLOAK_REALM=quantumstudio
-KEYCLOAK_CLIENT_ID=quantum-studio-backend
-KEYCLOAK_CLIENT_SECRET=your-secret-here
-
-# Encryption
-ENCRYPTION_KEY=your-32-character-encryption-key-here
-
-# Gemini AI
-GEMINI_API_KEY=your-gemini-api-key
-
-# qiskit-runner
-QISKIT_RUNNER_URL=http://localhost:5000
-```
-
-#### 4. Setup Database
-
-```bash
 npm run migrate:latest
 ```
 
-#### 5. Start Server
+Check with `npm run migrate:status`. Migrations need Postgres up, `.env` present and `project_ext` created (step 5).
+
+### 7. Keycloak setup
+
+Users sign in through Keycloak, so you need a realm, a client and a user. This is a one-time setup in the Keycloak admin console (written for **Keycloak 24**, the version in `docker-compose.yml`; menu labels may differ slightly in other versions).
+
+1. Open <http://localhost:8080> and click **Administration Console**. Sign in with `KEYCLOAK_ADMIN` / `KEYCLOAK_ADMIN_PASSWORD` from your `.env`.
+2. **Create the realm.** Click the realm dropdown at the top left (it shows **master**) → **Create realm**. Set **Realm name** to `quantumstudio` (it must equal `KEYCLOAK_REALM`) and click **Create**. Make sure the new realm is the one selected.
+3. **Create the client.** In the left menu go to **Clients** → **Create client**.
+   - *General settings*: **Client type** `OpenID Connect`, **Client ID** `quantum-studio-backend` (it must equal `KEYCLOAK_CLIENT_ID`). Click **Next**.
+   - *Capability config*: turn **Client authentication** **ON** (this makes it a *confidential* client with a secret) and make sure **Standard flow** is ticked. Click **Next**.
+   - *Login settings*: set **Valid redirect URIs** to `http://localhost:3000/api/auth/callback`. Click **Save**.
+4. **Copy the client secret.** Open the client's **Credentials** tab, copy **Client secret**, and paste it into `.env` as `KEYCLOAK_CLIENT_SECRET`.
+5. **Create a user.** Go to **Users** → **Create new user**. Fill in **Username** (and, recommended, **Email**, **First name**, **Last name**) and click **Create**. Open the **Credentials** tab → **Set password**, enter a password, switch **Temporary** **OFF**, and save.
+6. *(Optional)* **Let people register themselves.** **Realm settings** → **Login** tab → turn **User registration** **ON**. A **Register** link then appears on the login page.
+
+If you changed `PORT` in `.env`, use that port in the redirect URI. The API builds the callback URL as `http://localhost:<PORT>/api/auth/callback`.
+
+### 8. Start the API
 
 ```bash
-# Development
-npm run dev
-
-# Production
-npm run start
+npm start
 ```
 
-#### 6. Verify Health
+The API reads `.env` at startup. Restart it after any `.env` change (including the client secret from step 7). It stops with a clear message if a required variable is missing.
+
+### 9. Verify
 
 ```bash
 curl http://localhost:3000/health
-# Response: {"status":"ok","timestamp":"..."}
+# {"status":"ok","timestamp":"..."}
+
+curl http://localhost:5001/health
+# {"status":"ok","qiskit":"2.6.2","python":"3.12.16"}
 ```
+
+Then open the Quantum Studio extension in VS Code and sign in with the user from step 7.
 
 ---
 
@@ -212,10 +238,10 @@ curl http://localhost:3000/health
 
 ```bash
 npm install              # Install dependencies
-npm run dev              # Start dev server
-npm run start            # Start production server
+npm start                # Start the API
 npm run migrate:latest   # Run all pending migrations
-npm run migrate:rollback # Rollback last migration
+npm run migrate:rollback # Roll back the last batch of migrations
+npm run migrate:status   # Show applied / pending migrations
 ```
 
 ### Project Structure
@@ -225,28 +251,24 @@ quantum-studio-backend/
 ├── src/
 │   ├── index.js                    # Entry point
 │   ├── config/
-│   │   ├── keycloak.js             # Keycloak + session setup
-│   │   └── database.js             # Knex connection
+│   │   ├── keycloak.js             # Keycloak + Redis session setup
+│   │   ├── db.js                   # Knex connection
+│   │   └── encryption.js           # AES-256-GCM helpers
 │   ├── middleware/
-│   │   ├── errorHandler.js         # Global error handling
-│   │   └── auth.js                 # Auth helpers
-│   ├── routes/
-│   │   ├── auth.js                 # Authentication
-│   │   ├── circuit.js              # Circuit extraction
-│   │   ├── ai.js                   # AI chat
-│   │   ├── users.js                # User management
-│   │   ├── apiKeys.js              # API key storage
-│   │   ├── practice.js             # Exercise tracking
-│   │   ├── progress.js             # Progress sync
-│   │   ├── projects.js             # Project management
-│   │   ├── challenges.js           # Daily challenges
-│   │   └── analytics.js            # Usage analytics
+│   │   ├── errorHandler.js         # AppError, global error handling
+│   │   ├── auth.js                 # protect, getUser
+│   │   ├── ensureUser.js           # Upserts the Keycloak user
+│   │   └── rateLimit.js            # Circuit endpoint rate limits
+│   ├── routes/                     # auth, circuit, ai, users, apiKeys, practice,
+│   │                               # progress, projects, challenges, analytics
 │   ├── services/
-│   │   ├── UserService.js          # User CRUD
-│   │   └── Encryption.js           # AES-256-GCM
+│   │   ├── UserService.js          # User upsert / lookup
+│   │   └── qiskitRunner.js         # Client for the qiskit-runner
 │   └── models/
 │       └── migrations/             # Knex migrations
-├── qiskit-runner/                  # Docker container
+├── qiskit-runner/                  # Dockerised Qiskit service (Flask)
+├── db/init/                        # SQL run on first Postgres start
+├── .env.example
 ├── package.json
 ├── knexfile.js
 ├── docker-compose.yml
@@ -265,12 +287,21 @@ quantum-studio-backend/
 | `/api/auth/callback` | GET | No | OAuth2 callback |
 | `/api/auth/logout` | GET | No | Logout + Keycloak redirect |
 | `/api/auth/me` | GET | JWT | Get current user profile |
+| `/api/auth/token` | GET | JWT | Return the current access token |
 
-### Circuit Extraction
+A request without a valid token to a protected route gets a plain-text **403**.
+
+### Circuit Extraction and Analysis
 
 | Endpoint | Method | Auth | Purpose |
 |----------|--------|------|---------|
 | `/api/circuit/extract` | POST | JWT | Extract circuits from Python code |
+| `/api/circuit/simulate` | POST | JWT | Run shots on the Aer simulator |
+| `/api/circuit/statevector` | POST | JWT | Final statevector |
+| `/api/circuit/noise` | POST | JWT | Simulate under a noise model |
+| `/api/circuit/optimize` | POST | JWT | Transpile at optimization level 0–3 |
+
+Errors use the envelope `{ "status": "fail" | "error", "error": "...", "code": "..." }`. Details of each request body are in `BACKEND_ARCHITECTURE.md`.
 
 **Request**:
 ```json
@@ -296,8 +327,9 @@ quantum-studio-backend/
 
 | Endpoint | Method | Auth | Purpose |
 |----------|--------|------|---------|
-| `/api/users/profile` | GET/PUT | JWT | Get or update profile |
-| `/api/users/settings` | GET/PUT | JWT | Get or update settings |
+| `/api/users/me` | GET | JWT | Get current user |
+| `/api/users` | POST | JWT | Create or merge a user |
+| `/api/users/:id` | DELETE | JWT | Soft-delete yourself (or admin) |
 
 ### API Keys
 
@@ -312,108 +344,84 @@ quantum-studio-backend/
 | Endpoint | Method | Auth | Purpose |
 |----------|--------|------|---------|
 | `/api/practice` | POST/GET | JWT | Submit attempt / get history |
-| `/api/progress/lessons` | GET | JWT | Get lesson progress |
+| `/api/progress/learn` | GET/POST | JWT | Get / mark completed lessons |
 | `/api/challenges/daily` | GET | JWT | Get daily challenge |
 
 ---
 
 ## 🗄️ Database
 
-### Key Tables
-
-```sql
--- Core user records synced from Keycloak
-CREATE TABLE users (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  keycloak_id VARCHAR(255) UNIQUE NOT NULL,
-  email VARCHAR(255),
-  display_name VARCHAR(255),
-  created_at TIMESTAMP DEFAULT NOW(),
-  is_deleted BOOLEAN DEFAULT FALSE
-);
-
--- AES-256-GCM encrypted API keys
-CREATE TABLE api_keys (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id UUID NOT NULL REFERENCES users(id),
-  provider VARCHAR(50) NOT NULL,
-  encrypted_key TEXT NOT NULL,
-  model VARCHAR(100),
-  created_at TIMESTAMP DEFAULT NOW(),
-  is_deleted BOOLEAN DEFAULT FALSE
-);
-
--- Exercise submission history
-CREATE TABLE practice_attempts (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id UUID NOT NULL REFERENCES users(id),
-  exercise_id VARCHAR(255) NOT NULL,
-  domain_id VARCHAR(100),
-  success BOOLEAN,
-  created_at TIMESTAMP DEFAULT NOW()
-);
-
--- Lesson completion progress
-CREATE TABLE progress_learn (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id UUID NOT NULL REFERENCES users(id),
-  domain_id VARCHAR(100) NOT NULL,
-  lesson_id VARCHAR(255) NOT NULL,
-  completed_at TIMESTAMP DEFAULT NOW(),
-  UNIQUE(user_id, domain_id, lesson_id)
-);
-```
+The application database is `project_ext` (created by `db/init/01-create-app-db.sql`, see [Database init](#5-database-init)). The tables (users, api_keys, projects, practice_attempts, progress_learn, progress_exercise, user_daily_activity, user_struggle_log, analytics_events) are created by the Knex migrations in `src/models/migrations/`. See `BACKEND_ARCHITECTURE.md` for a column summary and for a known mismatch between some route code and the migrations.
 
 ### Migrations
 
 ```bash
 npm run migrate:latest   # Run pending
-npm run migrate:rollback # Rollback last
-npx knex migrate:status  # Check status
+npm run migrate:rollback # Roll back the last batch
+npm run migrate:status   # Check status
 ```
 
 ---
 
 ## ⚙️ Configuration
 
-### Required Environment Variables
+All configuration lives in `.env` (copy `.env.example`, which documents every variable). `docker-compose.yml` reads the same file for the Postgres and Keycloak admin credentials.
+
+### Required environment variables
+
+The API refuses to start without these:
 
 | Variable | Purpose |
 |----------|---------|
 | `DATABASE_URL` or `DB_HOST` | PostgreSQL connection |
 | `REDIS_URL` | Redis connection |
-| `KEYCLOAK_URL` | Keycloak server URL |
+| `KEYCLOAK_URL` | Keycloak base URL (`http://localhost:8080`, no `/auth`) |
 | `KEYCLOAK_REALM` | Keycloak realm name |
 | `KEYCLOAK_CLIENT_ID` | OAuth2 client ID |
-| `ENCRYPTION_KEY` | 32-char AES-256 key |
+| `ENCRYPTION_KEY` | 64 hex characters (32 bytes) for AES-256-GCM |
+
+`KEYCLOAK_CLIENT_SECRET`, `SESSION_SECRET`, `HOST`, `PORT`, `QISKIT_RUNNER_URL` and the `DB_*` variables are also read; see `.env.example`. AI provider keys (e.g. Gemini) are not environment variables: each user stores their own in the extension's Settings, and they are saved encrypted.
+
+### Tuning the Qiskit runner
+
+CPU, memory, qubit caps and runner timeouts are set in `docker-compose.yml` under `qiskit-runner` (`cpus`, `memory`, `MAX_SIM_QUBITS`, `MAX_SV_QUBITS`, `EXEC_TIMEOUT`, `ANALYZE_TIMEOUT`). Simulation runs on your own machine and can keep a CPU core busy; see the *Limitations* section of the frontend README. After editing, apply the change with `docker compose --profile qiskit up -d qiskit-runner`.
 
 ---
 
-## 🚀 Deployment
+## 🔒 Security notes
 
-### Docker Compose (Development)
-
-```bash
-docker-compose up
-```
-
-Starts: PostgreSQL, Redis, Backend (port 3000), qiskit-runner (port 5000), Keycloak (port 8080).
+- **Everything binds to localhost.** `docker-compose.yml` publishes PostgreSQL, Redis, Keycloak and the runner on `127.0.0.1` only, and the API listens on `HOST` (default `127.0.0.1`). Don't change these to `0.0.0.0` or remove the `127.0.0.1:` prefix unless you understand the exposure.
+- **The qiskit-runner executes arbitrary Python code** from whatever it receives, and has no authentication. Never expose port 5001 to a network or the internet, and don't put a reverse proxy in front of it.
+- **Change the default passwords.** Set `POSTGRES_PASSWORD`, `KEYCLOAK_ADMIN_PASSWORD` and the secrets in `.env`. If the variables are unset, Compose falls back to the old `admin` / `admin` defaults.
+- **Password changes only take effect on a fresh Postgres volume.** Postgres stores its user and password when the data volume is created, so editing `POSTGRES_PASSWORD` later has no effect on an existing install. Either change the password inside Postgres (`ALTER USER admin PASSWORD '...';`) and update `DB_PASSWORD` to match, or start over with `docker compose down -v` (**this deletes all data**, including Keycloak users). The Keycloak admin password behaves the same way: it is applied only when the admin user is first created.
+- Keep `.env` private and back up `ENCRYPTION_KEY`.
 
 ---
 
 ## 🐛 Troubleshooting
 
 ### Database Connection Failed
-Check `DATABASE_URL` in `.env` and confirm PostgreSQL is running.
+Check the `DB_*` values (or `DATABASE_URL`) in `.env` and confirm PostgreSQL is running (`docker compose ps`). `DB_USER` / `DB_PASSWORD` must match what the Postgres volume was created with. If the error is `database "project_ext" does not exist`, run the command in [step 5, Database init](#5-database-init).
 
 ### Keycloak Authentication Failed
-Verify `KEYCLOAK_CLIENT_ID` and `KEYCLOAK_CLIENT_SECRET` match Keycloak admin console.
+Verify `KEYCLOAK_CLIENT_ID` and `KEYCLOAK_CLIENT_SECRET` match the Keycloak admin console (client → **Credentials**), that the redirect URI is exactly `http://localhost:3000/api/auth/callback`, and restart the API after editing `.env`.
 
 ### Circuit Extraction Unavailable
-Check qiskit-runner: `curl http://localhost:5000/health` and verify `QISKIT_RUNNER_URL`.
+Check the runner: `curl http://localhost:5001/health`, and confirm `QISKIT_RUNNER_URL` points to port **5001**. If it isn't running: `docker compose --profile qiskit up -d qiskit-runner`.
+
+### Runner image build hangs at `pip install`
+On some networks PyPI times out over IPv4, so `docker compose build` stalls. Build the image with host networking instead, then start the runner:
+
+```bash
+docker build --network host -t quantum-studio-backend-qiskit-runner ./qiskit-runner
+docker compose --profile qiskit up -d qiskit-runner
+```
 
 ### Encryption Key Invalid
-Generate a 32-char key: `node -e "console.log(require('crypto').randomBytes(16).toString('hex'))"`
+`ENCRYPTION_KEY` must be exactly 64 hex characters. Generate one with `openssl rand -hex 32` (or `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`).
+
+### Port already in use
+Another program is using 5432, 6379, 8080, 5001 or 3000. Stop it, or change the left-hand port in `docker-compose.yml` (keep the `127.0.0.1:` prefix) and the matching URL in `.env`. The extension expects the API on port 3000.
 
 ---
 
@@ -427,15 +435,15 @@ Generate a 32-char key: `node -e "console.log(require('crypto').randomBytes(16).
 
 ## 📞 Support
 
-Contact: `support@quantumstudio.dev`
+`TODO(maintainer): confirm a support contact (the previous address, support@quantumstudio.dev, could not be verified).`
 
 ---
 
 ## 📄 License
 
-[Specify your license here]
+`TODO(maintainer): choose a license and add a LICENSE file.`
 
 ---
 
-**Last Updated**: 2026-09-26  
+**Last Updated**: 2026-11-08  
 **Status**: Active Development

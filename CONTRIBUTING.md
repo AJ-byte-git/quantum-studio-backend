@@ -21,19 +21,29 @@ git checkout -b feature/your-feature-name
 
 ### 3. Set Up Development Environment
 
+You need **Node.js 20 LTS or newer** (enforced by `engines` in `package.json`), Git, and Docker with Compose v2. The first-time setup (secrets, containers, database, Keycloak realm and client) is described step by step in the [README, Getting Started](README.md#-getting-started); follow it once, then:
+
 ```bash
 npm install
-cp .env.example .env  # Configure environment
-npm run migrate:latest  # Run migrations
-npm run dev  # Start development server
+cp .env.example .env     # then replace every `change-me` (see the README)
+docker compose up -d     # PostgreSQL, Redis, Keycloak (127.0.0.1 only)
+docker compose --profile qiskit up -d qiskit-runner
+npm run migrate:latest   # Run migrations
+npm start                # Start the API (there is no `npm run dev` / auto-reload)
 ```
+
+Restart `npm start` after code or `.env` changes.
 
 ### 4. Verify Setup
 
 ```bash
 curl http://localhost:3000/health
 # Response: {"status":"ok","timestamp":"..."}
+curl http://localhost:5001/health
+# Response: {"status":"ok","qiskit":"2.6.2","python":"3.12.16"}
 ```
+
+> The qiskit-runner executes arbitrary Python code. Keep it bound to `127.0.0.1` (the default in `docker-compose.yml`) and never expose it to a network.
 
 ---
 
@@ -84,13 +94,17 @@ Use custom AppError class:
 ```javascript
 import { AppError } from '../middleware/errorHandler.js';
 
-// Throw errors with code and message
+// Throw errors with message, HTTP status and (optionally) a machine-readable code
 throw new AppError('User not found', 404);
-throw new AppError('Unauthorized', 401);
+throw new AppError('`code` is required', 400, 'VALIDATION_ERROR');
 
-// Global error handler catches and formats response
-// { status: 404, message: 'User not found', timestamp: '...' }
+// The global error handler (src/middleware/errorHandler.js) formats the response:
+// 4xx -> { "status": "fail",  "error": "User not found", "code": "..." }
+// 5xx -> { "status": "error", "error": "...",            "code": "..." }
+// `code` is present only when the error carries one.
 ```
+
+Wrap async route handlers in `catchAsync(...)` so rejected promises reach the error handler. Authentication failures are different: `keycloak-connect` answers a missing or invalid token with a plain-text **403** ("Access denied"), not a JSON error.
 
 ### Database Operations
 
@@ -113,16 +127,17 @@ const user = await db.raw(`SELECT * FROM users WHERE id = ?`, [userId]);
 
 ### Environment Variables
 
-Always use for sensitive data:
+Never hardcode secrets or deployment-specific values; read them from `process.env` and add every new variable to `.env.example` (with a placeholder, never a real value):
 
 ```javascript
 // Good
-const apiKey = process.env.GEMINI_API_KEY;
-if (!apiKey) throw new Error('Missing GEMINI_API_KEY');
+const runnerUrl = process.env.QISKIT_RUNNER_URL || 'http://localhost:5001';
 
 // Bad
-const apiKey = 'hardcoded-secret-key';
+const secret = 'hardcoded-secret-key';
 ```
+
+Users' AI provider keys (e.g. Gemini) are **not** environment variables: each user stores their own through the API-keys endpoints, and the backend keeps them encrypted in the database (AES-256-GCM, using `ENCRYPTION_KEY`).
 
 ### Logging
 
@@ -145,8 +160,10 @@ console.error('Database connection failed:', error);
 ```javascript
 // src/routes/myFeature.js
 import express from 'express';
-import { keycloak } from '../config/keycloak.js';
-import { AppError } from '../middleware/errorHandler.js';
+import { protect } from '../middleware/auth.js';
+import { ensureUser } from '../middleware/ensureUser.js';
+import { catchAsync, AppError } from '../middleware/errorHandler.js';
+import db from '../config/db.js';
 
 const router = express.Router();
 
@@ -155,45 +172,32 @@ const router = express.Router();
  * Requires authentication
  * Returns feature data for authenticated user
  */
-router.get('/data', keycloak.protect(), async (req, res, next) => {
-  try {
-    const userId = req.kauth.grant.access_token.content.sub;
-    
-    // Fetch data
-    const data = await db('my_table')
-      .where('user_id', userId)
-      .select();
-    
-    res.json({ success: true, data });
-  } catch (error) {
-    next(error);  // Pass to error handler
-  }
-});
+router.get('/data', protect, ensureUser, catchAsync(async (req, res) => {
+  // ensureUser attaches the local users row as req.localUser
+  const data = await db('my_table')
+    .where('user_id', req.localUser.id)
+    .select();
+
+  res.json({ success: true, data });
+}));
 
 /**
  * POST /api/my-feature/create
  * Creates new feature record
  */
-router.post('/create', keycloak.protect(), async (req, res, next) => {
-  try {
-    const { name } = req.body;
-    const userId = req.kauth.grant.access_token.content.sub;
-    
-    // Validate
-    if (!name) throw new AppError('Name is required', 400);
-    
-    // Create
-    const [id] = await db('my_table').insert({
-      user_id: userId,
-      name,
-      created_at: new Date()
-    });
-    
-    res.status(201).json({ id, name });
-  } catch (error) {
-    next(error);
-  }
-});
+router.post('/create', protect, ensureUser, catchAsync(async (req, res) => {
+  const { name } = req.body;
+
+  // Validate
+  if (!name) throw new AppError('Name is required', 400, 'VALIDATION_ERROR');
+
+  // Create (Postgres: use returning())
+  const [row] = await db('my_table')
+    .insert({ user_id: req.localUser.id, name })
+    .returning(['id', 'name']);
+
+  res.status(201).json(row);
+}));
 
 export default router;
 ```
@@ -260,10 +264,10 @@ router.get('/data', async (req, res, next) => {
 ### Adding a Database Migration
 
 ```bash
-# Create migration file
-npx knex migrate:make create_my_table
+# Create migration file (no npm script exists for this; call knex through node)
+node node_modules/knex/bin/cli.js migrate:make create_my_table
 
-# Edit: src/models/migrations/YYYYMMDD_create_my_table.js
+# Edit the generated file in src/models/migrations/ (knex prefixes it with a timestamp)
 ```
 
 **Migration Template**:
@@ -295,10 +299,12 @@ export async function down(knex) {
 }
 ```
 
-Run migration:
+Run and inspect migrations:
 
 ```bash
-npm run migrate:latest
+npm run migrate:latest   # apply pending migrations
+npm run migrate:status   # list applied / pending
+npm run migrate:rollback # undo the last batch
 ```
 
 ---
@@ -315,20 +321,20 @@ curl http://localhost:3000/health
 
 # Protected endpoint (requires JWT token)
 curl -H "Authorization: Bearer $JWT_TOKEN" \
-  http://localhost:3000/api/users/profile
+  http://localhost:3000/api/users/me
 
-# POST with data
-curl -X POST http://localhost:3000/api/quantum/extract-circuit \
+# POST with data (the analyze endpoints are simulate, statevector, noise and optimize)
+curl -X POST http://localhost:3000/api/circuit/extract \
   -H "Authorization: Bearer $JWT_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"code":"from qiskit import QuantumCircuit"}'
+  -d '{"code":"from qiskit import QuantumCircuit\nqc = QuantumCircuit(2)\nqc.h(0)"}'
 ```
 
-### Automated Tests (When Implemented)
+To get `$JWT_TOKEN`, sign in from the VS Code extension; the token is returned to it by `/api/auth/callback`.
 
-```bash
-npm run test
-```
+### Automated Tests
+
+There are no automated tests yet: `npm run test` is a placeholder that prints an error and exits 1.
 
 ### Testing Checklist
 
@@ -336,7 +342,7 @@ Before committing:
 
 - [ ] Endpoint returns correct HTTP status
 - [ ] Response format matches API spec
-- [ ] Auth is enforced (401 without token)
+- [ ] Auth is enforced (a request without a valid token gets 403)
 - [ ] Error messages are helpful
 - [ ] Database changes are saved correctly
 - [ ] No sensitive data in logs
@@ -352,9 +358,6 @@ Before committing:
 # Test manually
 curl http://localhost:3000/health
 
-# Check code style (linting when implemented)
-npm run lint
-
 # Review database migrations
 git diff src/models/migrations/
 ```
@@ -368,6 +371,8 @@ body (optional)
 
 footer (optional)
 ```
+
+> Lint is not configured: there is no `lint` script or ESLint config in this repository, so there is nothing to run before committing.
 
 **Types**: feat, fix, docs, refactor, test, chore  
 **Scope**: Component affected (auth, circuit, ai, user, db)
@@ -405,7 +410,7 @@ git checkout -b feature/my-feature
 
 ```bash
 # Start server
-npm run dev
+npm start
 
 # In another terminal, test endpoints
 curl http://localhost:3000/health
@@ -445,7 +450,7 @@ Brief summary of changes
 
 ## Testing
 Steps to test:
-1. Start server with `npm run dev`
+1. Start server with `npm start`
 2. Call endpoint with `curl ...`
 3. Verify response includes X
 
@@ -486,13 +491,13 @@ Once approved, maintainer merges PR.
 Title: Circuit extraction fails for multi-qubit circuits
 
 Environment:
-- Node 18.x
-- npm 9.x
-- PostgreSQL 14
+- Node 20.x
+- npm 10.x
+- Docker 27 / Compose v2
 - Backend 1.0.0
 
 Reproduction:
-1. Call POST /api/quantum/extract-circuit
+1. Call POST /api/circuit/extract
 2. Send code with 10-qubit circuit
 3. Wait for response
 
@@ -605,17 +610,20 @@ async function extractCircuits(code) {
 ```bash
 # Development
 npm install              # Install dependencies
-npm run dev              # Start dev server (nodemon)
-npm run start            # Start production server
+npm start                # Start the API (no dev/auto-reload script)
 
 # Database
 npm run migrate:latest   # Run all pending migrations
-npm run migrate:rollback # Rollback last migration
+npm run migrate:rollback # Roll back the last batch
 npm run migrate:status   # Check migration status
-npx knex migrate:make NAME  # Create new migration
+node node_modules/knex/bin/cli.js migrate:make NAME  # Create new migration
 
-# Testing
-npm run test             # Run tests
+# Services (Docker)
+docker compose up -d                                  # PostgreSQL, Redis, Keycloak
+docker compose --profile qiskit up -d qiskit-runner   # Qiskit runner
+
+# Not available yet
+# npm run lint / npm run test: no lint config and no tests exist
 
 # Cleanup
 rm -rf node_modules/     # Remove dependencies
@@ -644,4 +652,4 @@ npm cache clean --force  # Clean npm cache
 
 Thank you for contributing! 🎉
 
-**Last Updated**: 2026-09-26
+**Last Updated**: 2026-11-08
