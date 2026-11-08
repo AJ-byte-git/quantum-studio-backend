@@ -268,7 +268,8 @@ callRunner(path, payload, { timeoutMs, res })
     POST ${QISKIT_RUNNER_URL, default http://localhost:5001}/<op>   (.env.example: http://127.0.0.1:5001)
     8 s for /extract, 25 s for analysis; aborted if the client disconnects
     ├─ connection refused     → 502 RUNNER_UNAVAILABLE
-    ├─ runner 5xx             → 502 INTERNAL_ERROR (runner's message passes through)
+    ├─ runner 503 RUNNER_BUSY → 503 RUNNER_BUSY + Retry-After (passed through; transient)
+    ├─ any other runner 5xx   → 502 INTERNAL_ERROR (runner's message passes through)
     ├─ invalid JSON body      → 502 INTERNAL_ERROR
     ├─ no answer in time      → 504 RUNNER_TIMEOUT
     └─ runner 4xx/422         → passed through with its code
@@ -280,20 +281,40 @@ callRunner(path, payload, { timeoutMs, res })
 
 | Module | Role |
 |--------|------|
-| `app.py` | Flask app served by gunicorn (`gthread`): `/health`, `/extract`, `/simulate`, `/statevector`, `/noise`, `/optimize`. Validates requests, runs the extractor/analyzer in a fresh Python subprocess (own process group, stripped env) with a timeout (`EXEC_TIMEOUT` 5 s for extract, `ANALYZE_TIMEOUT` 20 s for analysis; the whole group is killed on timeout), and maps error codes to HTTP statuses |
-| `sandbox.py` | Imported inside that subprocess: executes the user code in a fresh namespace, protects stdout at fd level so `print()` cannot corrupt the JSON, turns failures into error codes (with line numbers), finds circuits and computes stats |
+| `app.py` | Flask app served by gunicorn (`gthread`): `/health`, `/extract`, `/simulate`, `/statevector`, `/noise`, `/optimize`. Validates requests, runs each one as a job in the warm pool with a timeout (`EXEC_TIMEOUT` 5 s for extract, `ANALYZE_TIMEOUT` 20 s for analysis), and maps the outcome to an HTTP status and error code |
+| `pool.py` | The warm pool (execution model below): forkserver with Qiskit preloaded, one fresh process per job, job slots (`MAX_CONCURRENT_JOBS`), timeout and process-group kill, self-healing, `/health` pool info |
+| `job.py` | Runs inside each job process: own session, stripped environment, not dumpable, fd-level output isolation, then the extractor or analyzer; sends one JSON result frame back through a pipe |
+| `sandbox.py` | Imported inside the job process: executes the user code in a fresh namespace, keeps user output away from the result channel at fd level, turns failures into error codes (with line numbers), finds circuits and computes stats |
 | `circuit_extractor.py` | `/extract`: `name, qasm, textDraw, num_qubits, num_gates, framework, depth, tCount, twoQubitGates, numClbits, unusedQubits, hasMeasurements, ops` per circuit, in definition order |
 | `circuit_analyzer.py` | Simulate (AerSimulator; `measure_all` on a copy if the circuit has no measurements), statevector (final measurements removed, ≤ 64 terms), noise (5 Aer noise models on the circuit transpiled to `rz, sx, x, cx` at level 0; Hellinger fidelity), optimize (preset pass manager, level 0 vs requested level) |
 
-Limits (set in `docker-compose.yml`): `MAX_SIM_QUBITS` 20, `MAX_SV_QUBITS` 16, `cpus` 1.0, memory 1 GB. Raising a qubit cap roughly doubles the memory needed per extra qubit. The runner is published on `127.0.0.1:5001` only. Image `python:3.12.16-slim` with pinned `qiskit==2.6.2`, `qiskit-aer==0.18.2`, `flask==3.1.3`, `gunicorn==26.2.0`.
+Limits (set in `docker-compose.yml`): `MAX_SIM_QUBITS` 20, `MAX_SV_QUBITS` 16, `MAX_CONCURRENT_JOBS` 4, `cpus` 1.0, memory 1 GB. Raising a qubit cap roughly doubles the memory needed per extra qubit. The runner is published on `127.0.0.1:5001` only. Image `python:3.12.16-slim` with pinned `qiskit==2.6.2`, `qiskit-aer==0.18.2`, `flask==3.1.3`, `gunicorn==26.2.0`.
 
 Build and start (on some networks `docker compose build` hangs at pip because PyPI times out over IPv4; building with host networking avoids it):
 
 ```bash
 docker build --network host -t quantum-studio-backend-qiskit-runner ./qiskit-runner
 docker compose --profile qiskit up -d qiskit-runner
-curl -s localhost:5001/health     # {"python":"3.12.16","qiskit":"2.6.2","status":"ok"}
+curl -s localhost:5001/health
+# {"pool":{"inFlight":0,"max":4,"preloaded":["qiskit","qiskit_aer","qiskit.quantum_info","qiskit.transpiler","numpy"],"ready":true},
+#  "python":"3.12.16","qiskit":"2.6.2","status":"ok"}
 ```
+
+#### Execution model (warm pool, `pool.py` / `job.py`)
+
+Importing Qiskit takes about a second, so the runner does it once instead of in every request:
+
+- **Forkserver.** gunicorn's worker starts a multiprocessing *forkserver* at boot. It imports `PRELOAD_MODULES` once (`qiskit`, `qiskit_aer`, `qiskit.quantum_info`, `qiskit.transpiler`, `numpy`; one list in `pool.py`) and stays single-threaded, so forking it is safe.
+- **One brand-new process per request.** Every job is forked from the forkserver (copy-on-write, ready in milliseconds), handles one request, and exits. A process is never reused, so user code cannot leak globals or monkeypatches into the next request. In the child, `job.py` calls `os.setsid()` (own process group), resets `os.environ` to the stripped environment (`PATH`, `HOME=/tmp`, `PYTHONDONTWRITEBYTECODE`, `PYTHONUNBUFFERED`), makes itself not dumpable, points fd 0/1 at `/dev/null` and fd 2 at a pipe to the parent, then runs the extractor or analyzer.
+- **Result channel.** The child writes one length-prefixed JSON frame to a pipe; the parent parses it with `json.loads` and never unpickles data from a job. The parent reads the pipe *before* waiting for the child (large results cannot deadlock) and stops at the deadline.
+- **Ending a job.** The parent always kills the child's whole process group (`os.killpg`), which also removes anything the user code spawned. Past the timeout the request returns `422 EXECUTION_TIMEOUT`.
+- **Concurrency.** A `BoundedSemaphore(MAX_CONCURRENT_JOBS)` (default 4) limits running jobs. A request waits up to 2 s for a slot, then gets **`503 { success: false, code: "RUNNER_BUSY", error: "Runner busy, try again." }`** with `Retry-After: 1`. The Node API passes this through as `503 RUNNER_BUSY` (with `Retry-After`), and the extension treats it as transient.
+- **gunicorn layout: 1 worker × 16 threads.** Each worker process would start its own forkserver (Qiskit loaded again), and the semaphore lives inside the process, so one worker makes `MAX_CONCURRENT_JOBS` the limit for the whole container. Threads beyond the 4 running jobs wait for a slot or answer `/health`. With fewer threads, a burst would queue inside gunicorn before reaching the semaphore and wait longer than 2 s. gunicorn runs as `python -m gunicorn` because multiprocessing would otherwise re-run the gunicorn launcher script in every job process. Don't add `--preload`: the forkserver must belong to the worker that uses it.
+- **Self-healing.** If the forkserver dies, the next job starts a new one (about 1 s), and `/health` shows `ready: false` until then. Jobs running at that moment fail with `500 INTERNAL_ERROR` (Node: `502 INTERNAL_ERROR`).
+- **Crashes.** A job killed by a signal (segfault, abort, out-of-memory kill) is caused by the user code: `422 EXECUTION_ERROR` "Your code crashed the Python process (signal 11, segmentation fault)." A job that exits without a result for any other reason is `500 INTERNAL_ERROR`. (V1 answered a segfault with a timeout on hosts that collect core dumps; job processes are not dumpable, so the crash is reported at once.)
+- **`/health` → `pool`**: `ready` (forkserver running and its preload verified), `preloaded` (the modules the forkserver actually imported), `inFlight` (jobs running now), `max` (`MAX_CONCURRENT_JOBS`).
+
+Measured on the Bell circuit (1 CPU, 2026-11-08): `/extract` p50 15 ms (was 785 ms with a subprocess per request), `/simulate` 1000 shots p50 171 ms (was 900 ms), idle container memory 111 MiB (was 197 MiB), peak under 4 concurrent `/noise` 178 MiB (was 452 MiB).
 
 ### AI Chat (`/api/ai/*`)
 
@@ -513,7 +534,7 @@ router.get('/protected-endpoint', protect, ensureUser, catchAsync(async (req, re
 ### Network Exposure and Secrets
 
 - **Everything binds to localhost.** `docker-compose.yml` publishes PostgreSQL (5432), Redis (6379), Keycloak (8080) and the qiskit-runner (5001) on `127.0.0.1` only, and the API listens on `HOST` (default `127.0.0.1`).
-- **The qiskit-runner executes arbitrary Python** and has no authentication. It is sandboxed (subprocess, read-only container filesystem, 1 CPU / 1 GB limits, `no-new-privileges`), but it must never be exposed to a network.
+- **The qiskit-runner executes arbitrary Python** and has no authentication. It is sandboxed (a fresh process per request in its own process group, read-only container filesystem, 1 CPU / 1 GB limits, `no-new-privileges`), but it must never be exposed to a network.
 - Secrets live in `.env` (git-ignored; `.env.example` has placeholders only): `ENCRYPTION_KEY`, `SESSION_SECRET`, `KEYCLOAK_CLIENT_SECRET`, and the Postgres / Keycloak admin passwords read by `docker-compose.yml`. `SESSION_SECRET` is required: the API refuses to start without it (there is no built-in fallback).
 - The session cookie is `httpOnly` with `secure: false`, which is right for plain-HTTP localhost; set it to `true` behind HTTPS if the API is ever deployed beyond a single machine.
 - **CORS is off by default**, so browsers get no cross-origin access. The VS Code extension calls the API from Node (no `Origin` header) and login is a browser navigation, so neither needs it. To allow a browser app, set `CORS_ORIGINS` to a comma-separated allowlist (e.g. `http://localhost:5173`); only those origins are echoed back, with credentials allowed.
@@ -535,7 +556,7 @@ All Errors
 
 ### Global Error Handler
 
-`src/middleware/errorHandler.js`. `AppError(message, status, code?)` carries an optional machine-readable `code`.
+`src/middleware/errorHandler.js`. `AppError(message, status, code?, headers?)` carries an optional machine-readable `code` and optional response `headers` (used for `Retry-After` on `503 RUNNER_BUSY`).
 
 ```javascript
 // Response body
@@ -643,7 +664,7 @@ Backend receives /api/circuit/<op>
     ↓
 callRunner → POST http://localhost:5001/<op>   (QISKIT_RUNNER_URL)
     ↓
-qiskit-runner runs the code in a sandboxed subprocess (isolated container)
+qiskit-runner runs the code in a fresh process forked from its warm pool (isolated container)
     ↓
 Returns JSON (metrics, counts, amplitudes, …) or { error, code }
     ↓
