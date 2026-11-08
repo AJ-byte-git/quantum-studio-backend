@@ -13,8 +13,10 @@ This document describes the architecture of the QUANTUM STUDIO Node.js/Express b
 - Error handling and resilience
 - Performance and optimization
 
-**Document Version**: 2.0 (circuit endpoints `/api/circuit/*`, qiskit-runner sandbox)  
-**Last Updated**: 2026-11-07
+**Document Version**: 2.1 (circuit endpoints `/api/circuit/*`, qiskit-runner sandbox, self-host setup)  
+**Last Updated**: 2026-11-08
+
+For installing and running the backend, see [README.md](README.md). Variables are listed in `.env.example`.
 
 ---
 
@@ -31,7 +33,7 @@ This document describes the architecture of the QUANTUM STUDIO Node.js/Express b
 │    │  ├─ Connect Redis                                   │
 │    │  ├─ Setup Sessions                                  │
 │    │  ├─ Configure Keycloak                              │
-│    │  └─ Connect Database                                │
+│    │  └─ Listen on HOST:PORT (default 127.0.0.1:3000)    │
 │    │                                                       │
 │    ├─ Middleware Stack                                   │
 │    │  ├─ CORS                                            │
@@ -56,12 +58,12 @@ This document describes the architecture of the QUANTUM STUDIO Node.js/Express b
 │  Services (Business Logic)                               │
 │    ├─ UserService (CRUD, sync)                           │
 │    ├─ qiskitRunner.callRunner (timeout, client abort)    │
-│    ├─ Encryption (AES-256-GCM)                           │
+│    ├─ Encryption (AES-256-GCM, src/config/encryption.js) │
 │    └─ Route-specific services                            │
 │                                                            │
 │  Middleware (Cross-cutting concerns)                     │
 │    ├─ errorHandler (Global error catching)              │
-│    ├─ auth.js (Custom auth logic)                        │
+│    ├─ auth.js (protect, getUser), ensureUser.js          │
 │    ├─ rateLimit.js (extract 300/min, analyze 30/min)     │
 │    └─ Other middleware                                   │
 │                                                            │
@@ -89,58 +91,62 @@ This document describes the architecture of the QUANTUM STUDIO Node.js/Express b
 // src/index.js
 
 1. Load environment variables
-   └─ process.env.* via 'dotenv/config'
+   └─ process.env.* via 'dotenv/config' (reads .env; see .env.example)
 
-2. Validate critical environment
-   └─ Check: KEYCLOAK_URL, ENCRYPTION_KEY, DB_*, REDIS_URL
-   └─ Fail fast if missing
+2. Create Express app
+   ├─ CORS (origin reflected, credentials allowed)
+   └─ JSON body parsers (1 MB on /api/circuit, default 100 KB elsewhere)
 
-3. Create Express app
-   └─ app = express()
-
-4. Apply core middleware
-   ├─ CORS
-   └─ JSON body parser
-
-5. Connect external services (in async start())
-   ├─ Redis connection
-   ├─ Session middleware setup
-   ├─ Keycloak middleware initialization
-   └─ Database verification
-
-6. Mount routes
-   ├─ /api/auth/* (Auth routes)
-   ├─ /api/quantum/* (Circuit extraction)
-   ├─ /api/ai/* (AI chat)
-   ├─ /api/users/* (User management)
-   ├─ /api/api-keys/* (Key storage)
-   ├─ /api/practice/* (Exercise tracking)
-   ├─ /api/progress/* (Progress sync)
-   ├─ /api/projects/* (Project management)
-   ├─ /api/challenges/* (Daily challenges)
-   ├─ /api/analytics/* (Usage analytics)
-   └─ /health (Health check)
-
-7. Mount error handler
-   └─ Global catch-all for errors
-
-8. Start listening
-   └─ app.listen(PORT)
-   └─ Log: "Server running on http://..."
+3. async start():
+   ├─ Validate critical environment (fail fast, see below)
+   ├─ Connect Redis (sessions)
+   ├─ Session middleware (Redis store) + Keycloak middleware
+   ├─ Mount routes
+   ├─ Mount the global error handler
+   └─ app.listen(PORT, HOST)
 ```
+
+Knex (`src/config/db.js`) does not connect at boot; the pool opens its first connection on the first query. A wrong database setting therefore shows up as a failing request (or a failing `npm run migrate:*`), not as a startup error.
+
+### Routes (mounted in this order)
+
+```
+/                   → { message, health }
+/health             → { status: "ok", timestamp }
+/api/auth/*         → Keycloak login / callback / logout / me / token
+/api/projects/*     → Project sync
+/api/users/*        → Users
+/api/api-keys/*     → Encrypted AI provider keys
+/api/analytics/*    → Usage events
+/api/practice/*     → Exercise attempts
+/api/progress/*     → Learning progress
+/api/challenges/*   → Daily challenge and streak
+/api/ai/*           → Chat (Gemini)
+/api/circuit/*      → Extract + analyze (qiskit-runner)
+```
+
+(`src/routes/announcements.js` exists but is not mounted.)
+
+### Listening Address
+
+```javascript
+const PORT = process.env.PORT || 3000;
+const HOST = process.env.HOST || '127.0.0.1';
+app.listen(PORT, HOST, ...);
+```
+
+The API binds to loopback by default, so it is reachable only from the same machine. Set `HOST=0.0.0.0` only if the API ever runs inside a container.
 
 ### Fail-Fast Validation
 
 ```javascript
-// Before any request handling
-const requiredEnv = ['KEYCLOAK_URL', 'ENCRYPTION_KEY', ...];
-const missing = requiredEnv.filter(k => !process.env[k]);
-
-if (missing.length > 0) {
-  throw new Error(`Missing environment: ${missing.join(', ')}`);
-  // Process exits, logs error
-}
+// Before any request handling (src/index.js)
+const requiredEnv = ['KEYCLOAK_URL', 'KEYCLOAK_REALM', 'KEYCLOAK_CLIENT_ID', 'ENCRYPTION_KEY', 'REDIS_URL'];
+// plus: DATABASE_URL or DB_HOST
+// Missing -> throws "Missing critical environment variables: ..." and the process exits
 ```
+
+`ENCRYPTION_KEY` is only checked for presence here. Its format (exactly 64 hex characters) is enforced when a key is first encrypted, in `src/config/encryption.js`.
 
 ---
 
@@ -152,45 +158,38 @@ if (missing.length > 0) {
 HTTP Request from Frontend
     ↓
 CORS Middleware
-    ├─ Check origin
-    └─ Allow/reject
     ↓
 JSON Parser Middleware
-    ├─ Parse body
+    ├─ Parse body (1 MB limit on /api/circuit, 100 KB otherwise)
     └─ Attach to req.body
     ↓
 Session Middleware
     ├─ Retrieve session from Redis
     └─ Attach to req.session
     ↓
-Keycloak Middleware
-    ├─ Extract JWT from Authorization header
-    ├─ Validate token signature
-    ├─ Check expiration
-    ├─ Attach user to req.kauth
-    └─ Continue if valid, 401 if invalid
+keycloak.middleware()    (logout handling only; the client is bearer-only)
     ↓
-Route Handler (if public) OR Keycloak.protect() (if protected)
-    ├─ Extract user ID from req.kauth
-    ├─ Validate request parameters
-    ├─ Call service layer
-    ├─ Query database
-    └─ Return response
+Route
+    ├─ Public route → handler
+    └─ Protected route → `protect` (keycloak.protect()):
+        ├─ validates the signed Bearer JWT
+        ├─ valid   → req.kauth.grant populated, continue
+        └─ missing / invalid / expired → plain-text 403 "Access denied"
+    ↓
+[ensureUser]   upserts the Keycloak user into `users`, sets req.localUser
+    ↓
+Handler: validate input, call services / Knex, respond
     ↓
 Response sent to Frontend
 
 OR (on error)
 
     ↓
-Error thrown (AppError or native Error)
+Error thrown (AppError or native Error), forwarded by catchAsync / next(err)
     ↓
-Global Error Handler Middleware
-    ├─ Extract error code, message
-    ├─ Log error details
-    ├─ Format error response
-    └─ Send JSON error
+Global Error Handler (src/middleware/errorHandler.js)
     ↓
-Client receives: { status: code, message: msg, timestamp: ... }
+Client receives: { "status": "fail" | "error", "error": "<message>", "code"?: "<CODE>" }
 ```
 
 ---
@@ -202,45 +201,46 @@ Client receives: { status: code, message: msg, timestamp: ... }
 **File**: `src/routes/auth.js`
 
 ```
-POST   /api/auth/login          → Initiate Keycloak login
-GET    /api/auth/callback       → OAuth2 callback
-POST   /api/auth/logout         → Logout (protected)
-GET    /api/auth/me             → Get current user (protected)
-POST   /api/auth/refresh        → Refresh token (protected)
+GET    /api/auth/login?redirect=<url>  → Redirect the browser to the Keycloak login page
+GET    /api/auth/callback              → Exchange the authorization code for tokens, hand the access token to the redirect URL
+GET    /api/auth/logout                → Destroy the session, redirect to Keycloak logout
+GET    /api/auth/logged-out            → "Signed out" page
+GET    /api/auth/me                    → Current user profile (protected; upserts the user)
+GET    /api/auth/token                 → Raw access token of the current grant (protected)
 ```
 
-**Flow**:
+**Flow** (the `redirect` URL is a short-lived local HTTP server started by the extension):
 
 ```
-User clicks "Login" in VS Code
+User clicks "Sign in" in VS Code
     ↓
-Extension calls POST /api/auth/login
+Extension starts a local server on a free port and opens
+    http://localhost:3000/api/auth/login?redirect=http://localhost:<port>/callback
     ↓
-Backend generates Keycloak authorization URL
-    ↓
-Backend returns { redirectUrl: '...' }
-    ↓
-Frontend opens URL in browser
+Backend redirects the browser to
+    ${KEYCLOAK_URL}/realms/${KEYCLOAK_REALM}/protocol/openid-connect/auth
+    (client_id=KEYCLOAK_CLIENT_ID, redirect_uri=http://localhost:<PORT>/api/auth/callback,
+     state=<the extension's redirect URL>)
     ↓
 User authenticates with Keycloak
     ↓
-Keycloak redirects to /api/auth/callback?code=...
+Keycloak redirects to /api/auth/callback?code=...&state=...
     ↓
-Backend exchanges code for JWT token
+Backend POSTs the code + KEYCLOAK_CLIENT_SECRET to the realm's token endpoint
     ↓
-Backend stores token in session (Redis)
+Backend shows a "Signed in" page that redirects to <state>?token=<access_token>
     ↓
-Backend returns { token, user: { id, name, email } }
+Extension stores the token in SecretStorage
     ↓
-Frontend stores token in SecretStorage
-    ↓
-All subsequent requests include: Authorization: Bearer $TOKEN
+All subsequent requests include: Authorization: Bearer <token>
 ```
+
+`KEYCLOAK_URL` has **no** `/auth` prefix on Keycloak 24 (for example `http://localhost:8080`). The redirect URI `http://localhost:3000/api/auth/callback` must be registered on the Keycloak client; see the README ("Keycloak setup").
 
 ### Circuit Endpoints (`/api/circuit/*`)
 
 **Files**: `src/routes/circuit.js`, `src/services/qiskitRunner.js`, `src/middleware/rateLimit.js`
-**Contract**: `docs/planning/UI_DESIGN_SPEC.md` §12 (copied in `docs/architecture/API_DOCUMENTATION.md`)
+**Contract**: section 12 of the maintainers' UI design spec (`docs/planning/UI_DESIGN_SPEC.md`, not part of this repository). The summary below is self-contained.
 
 ```
 POST   /api/circuit/extract       (protected, 300 req/min)   { code }
@@ -265,7 +265,7 @@ Validation: code 1–100,000 code points, circuit ^[A-Za-z_][A-Za-z0-9_]*$,
             → 400 VALIDATION_ERROR / 413 PAYLOAD_TOO_LARGE
     ↓
 callRunner(path, payload, { timeoutMs, res })
-    POST ${QISKIT_RUNNER_URL:-http://localhost:5001}/<op>
+    POST ${QISKIT_RUNNER_URL, default http://localhost:5001}/<op>   (.env.example: http://127.0.0.1:5001)
     8 s for /extract, 25 s for analysis; aborted if the client disconnects
     ├─ connection refused     → 502 RUNNER_UNAVAILABLE
     ├─ runner 5xx             → 502 INTERNAL_ERROR (runner's message passes through)
@@ -285,9 +285,9 @@ callRunner(path, payload, { timeoutMs, res })
 | `circuit_extractor.py` | `/extract`: `name, qasm, textDraw, num_qubits, num_gates, framework, depth, tCount, twoQubitGates, numClbits, unusedQubits, hasMeasurements, ops` per circuit, in definition order |
 | `circuit_analyzer.py` | Simulate (AerSimulator; `measure_all` on a copy if the circuit has no measurements), statevector (final measurements removed, ≤ 64 terms), noise (5 Aer noise models on the circuit transpiled to `rz, sx, x, cx` at level 0; Hellinger fidelity), optimize (preset pass manager, level 0 vs requested level) |
 
-Limits: `MAX_SIM_QUBITS` 20, `MAX_SV_QUBITS` 16, container memory 1 GB. Image `python:3.12.16-slim` with pinned `qiskit==2.6.2`, `qiskit-aer==0.18.2`, `flask==3.1.3`, `gunicorn==26.2.0`.
+Limits (set in `docker-compose.yml`): `MAX_SIM_QUBITS` 20, `MAX_SV_QUBITS` 16, `cpus` 1.0, memory 1 GB. Raising a qubit cap roughly doubles the memory needed per extra qubit. The runner is published on `127.0.0.1:5001` only. Image `python:3.12.16-slim` with pinned `qiskit==2.6.2`, `qiskit-aer==0.18.2`, `flask==3.1.3`, `gunicorn==26.2.0`.
 
-Build and start (on the dev machine `docker compose build` hangs at pip, because PyPI times out over IPv4):
+Build and start (on some networks `docker compose build` hangs at pip because PyPI times out over IPv4; building with host networking avoids it):
 
 ```bash
 docker build --network host -t quantum-studio-backend-qiskit-runner ./qiskit-runner
@@ -300,56 +300,49 @@ curl -s localhost:5001/health     # {"python":"3.12.16","qiskit":"2.6.2","status
 **File**: `src/routes/ai.js`
 
 ```
-POST   /api/ai/chat (protected)
+POST   /api/ai/chat   (protected + ensureUser)
 ```
 
-**Request**:
+**Request / response**:
 
 ```json
-{
-  "message": "How does entanglement work?",
-  "context": {
-    "code": "...",
-    "circuit": { "num_qubits": 2 },
-    "currentLesson": "entanglement"
-  }
-}
+{ "message": "How does entanglement work?",
+  "code": "<contents of the active file, optional, truncated to 8000 characters>",
+  "isSocratic": false,
+  "apiKeyId": "<optional id of a stored key>" }
+```
+
+```json
+{ "reply": "...", "switchedToKey": "<label, only if the backend fell back to another key>" }
 ```
 
 **Flow**:
 
 ```
-Frontend sends message + context
+Extension sends message + code
     ↓
-Backend retrieves user's API key (encrypted in DB)
+Backend loads the user's active "Google Gemini" keys (encrypted in the database)
     ↓
-Backend decrypts key (in-memory only)
+Backend decrypts the chosen key in memory (never logged or returned)
     ↓
-Backend constructs Gemini prompt with context
+Backend builds the prompt: current code + the user's struggle history + the question
+    (Socratic mode appends an instruction to ask guiding questions only)
     ↓
-Backend calls Google Gemini API
+Backend calls the Gemini API (30 s timeout); on a 429 it tries the user's next key
     ↓
-Gemini returns response
-    ↓
-Backend encrypts response (optional)
-    ↓
-Backend returns { response: '...', metadata: {} }
-    ↓
-Backend logs usage (not the key, just usage)
-    ↓
-Frontend displays in chat
+Backend returns { reply, switchedToKey? } and increments the key's usage_count
 ```
 
-### User Management (`/api/users/*`)
+Gemini keys are per-user and stored through `/api/api-keys`; there is no server-wide Gemini environment variable.
+
+### Users (`/api/users/*`)
 
 **File**: `src/routes/users.js`
 
 ```
-GET    /api/users/profile       → Get user profile (protected)
-PUT    /api/users/profile       → Update profile (protected)
-GET    /api/users/settings      → Get settings (protected)
-PUT    /api/users/settings      → Update settings (protected)
-DELETE /api/users/account       → Delete account (protected, soft delete)
+GET    /api/users/me      → Current user's row (protected)
+POST   /api/users         → Create or merge a user by keycloak_id (protected)
+DELETE /api/users/:id     → Soft delete; only yourself, or an admin (protected)
 ```
 
 ### API Keys (`/api/api-keys/*`)
@@ -357,36 +350,34 @@ DELETE /api/users/account       → Delete account (protected, soft delete)
 **File**: `src/routes/apiKeys.js`
 
 ```
-GET    /api/api-keys            → List keys (protected, no secrets returned)
-POST   /api/api-keys            → Store new key (protected, encrypted)
-DELETE /api/api-keys/:id        → Delete key (protected)
+GET    /api/api-keys      → List the user's keys (protected; never returns the secret)
+POST   /api/api-keys      → Store a new key, encrypted { provider, secret_key, label?, model? }
+DELETE /api/api-keys/:id  → Revoke / soft-delete a key
 ```
 
-**Security**:
+**Encryption** (`src/config/encryption.js`):
 
 ```
-Encryption workflow:
-  1. User submits API key
-  2. Backend generates random IV (16 bytes)
-  3. Backend encrypts key: AES-256-GCM(key, IV, AAD=userId)
-  4. Backend stores: { encrypted_data, iv, auth_tag }
-  5. Key never appears in logs or responses
-  
-Decryption workflow:
-  1. Backend retrieves encrypted data
-  2. Backend decrypts: AES-256-GCM decrypt(encrypted_data, IV, AAD=userId)
-  3. Decrypted key only exists in memory
-  4. Key never returned to frontend
-  5. Decrypted key used to call Gemini
+Encrypt:
+  1. key = Buffer.from(ENCRYPTION_KEY, 'hex')       must be exactly 32 bytes (64 hex characters)
+  2. iv  = 12 random bytes
+  3. AES-256-GCM encrypt -> auth tag (16 bytes)
+  4. stored string:  <iv hex>:<auth tag hex>:<ciphertext hex>   (column `key_hash`)
+
+Decrypt:
+  Split on ':', verify the auth tag, decrypt in memory only. The key is never returned to the frontend.
 ```
+
+If `ENCRYPTION_KEY` is lost or changed, stored keys can no longer be decrypted. Generate it with `openssl rand -hex 32`.
 
 ### Practice Tracking (`/api/practice/*`)
 
 **File**: `src/routes/practice.js`
 
 ```
-POST   /api/practice/submit     → Submit exercise attempt (protected)
-GET    /api/practice/history    → Get past attempts (protected)
+GET    /api/practice           → Attempt history (protected)
+GET    /api/practice/summary   → Per-exercise summary (protected)
+POST   /api/practice           → Record an attempt { exercise_id, domain_id, passed, context_snapshot? } (protected)
 ```
 
 ### Progress (`/api/progress/*`)
@@ -394,111 +385,60 @@ GET    /api/practice/history    → Get past attempts (protected)
 **File**: `src/routes/progress.js`
 
 ```
-GET    /api/progress/lessons    → Get progress per lesson (protected)
-PUT    /api/progress/update     → Update progress (protected)
-GET    /api/progress/struggle   → Get struggle metrics (protected)
+GET    /api/progress/struggle        → Struggle metrics per concept (protected)
+POST   /api/progress/adaptive-path   → Adaptive path from { conceptIds } (protected)
+GET    /api/progress/learn           → Completed lessons (protected)
+POST   /api/progress/learn           → Mark a lesson complete { lesson_id, domain_id } (protected)
+```
+
+### Projects, Challenges, Analytics
+
+```
+GET    /api/projects              → The user's synced projects        (src/routes/projects.js)
+POST   /api/projects/sync         → Upsert a project
+DELETE /api/projects/:id          → Soft delete
+GET    /api/challenges/daily      → Daily challenge                   (src/routes/challenges.js)
+GET    /api/challenges/streak     → Practice streak
+POST   /api/analytics             → Record a usage event (optional auth, keycloak.checkSso())
 ```
 
 ---
 
 ## 🗄️ Database Schema
 
-### Users
+The application database is **`project_ext`** (Keycloak uses its own database, `keycloak`, in the same PostgreSQL server). `db/init/01-create-app-db.sql` creates `project_ext` the first time the Postgres data volume is created; on an existing volume, create it once by hand (README, "Database init"). Tables are created by the Knex migrations in `src/models/migrations/`:
 
-```sql
-CREATE TABLE users (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  keycloak_id VARCHAR(255) UNIQUE NOT NULL,
-  email VARCHAR(255),
-  name VARCHAR(255),
-  created_at TIMESTAMP DEFAULT NOW(),
-  updated_at TIMESTAMP DEFAULT NOW(),
-  is_deleted BOOLEAN DEFAULT FALSE
-);
+```bash
+npm run migrate:latest     # apply pending migrations
+npm run migrate:status     # list applied / pending
+npm run migrate:rollback   # undo the last batch
 ```
 
-**Purpose**: Core user records synced from Keycloak
+Connection settings come from `DATABASE_URL`, or `DB_HOST` / `DB_PORT` / `DB_USER` / `DB_PASSWORD` / `DB_NAME` (see `knexfile.js` and `.env.example`).
 
----
+Tables, as defined by the migrations (the migrations are the source of truth; this is a summary):
 
-### API Keys
+| Table | Key columns |
+|-------|-------------|
+| `users` | `id` (serial), `keycloak_id` (unique), `email`, `display_name`, `is_deleted`, `created_at`, `updated_at` |
+| `api_keys` | `id`, `user_id`, `label`, `provider`, `model`, `usage_count`, `is_deleted`, timestamps, plus the key columns (see note) |
+| `projects` | `id`, `user_id`, `name`, `description`, `path`, `metadata` (jsonb), `is_deleted`, timestamps |
+| `practice_attempts` | `id` (uuid), `user_id`, `exercise_id`, `domain_id`, `passed`, `context_snapshot`, `attempted_at`, `created_at` (full history: one row per attempt) |
+| `progress_learn` | `id` (uuid), `user_id`, `lesson_id`, `domain_id`, `completed_at`; unique per user, lesson and domain |
+| `progress_exercise` | `id` (uuid), `user_id`, `exercise_id`, `domain_id`, `passed`, `total_attempts`, `first_attempted_at`, `completed_at`, `updated_at` |
+| `user_daily_activity` | primary key (`user_id`, `activity_date`), `exercises_completed` |
+| `user_struggle_log` | `id` (uuid), `user_id`, `concept_id`, `attempts`, `failures`, `last_attempted_at`; unique per user and concept |
+| `analytics_events` | `id`, `user_id` (nullable), `event_type`, `payload` (jsonb), `created_at` |
 
-```sql
-CREATE TABLE api_keys (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id UUID NOT NULL REFERENCES users(id),
-  provider VARCHAR(50) NOT NULL,           -- 'gemini', 'openai'
-  encrypted_key TEXT NOT NULL,             -- AES-256-GCM encrypted
-  model VARCHAR(100),                      -- 'gemini-2.0-flash'
-  created_at TIMESTAMP DEFAULT NOW(),
-  used_at TIMESTAMP,
-  is_deleted BOOLEAN DEFAULT FALSE,
-  
-  INDEX user_id_idx ON api_keys(user_id)
-);
-```
-
-**Purpose**: Securely store user's external API keys
-
----
-
-### Practice Attempts
-
-```sql
-CREATE TABLE practice_attempts (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id UUID NOT NULL REFERENCES users(id),
-  exercise_id VARCHAR(255) NOT NULL,
-  code TEXT,                               -- Code submitted
-  result VARCHAR(50),                      -- 'pass', 'fail'
-  feedback TEXT,                           -- Grading feedback
-  created_at TIMESTAMP DEFAULT NOW(),
-  
-  INDEX user_exercise_idx ON practice_attempts(user_id, exercise_id)
-);
-```
-
-**Purpose**: Track all exercise attempts for learning analytics
-
----
-
-### Progress Learn
-
-```sql
-CREATE TABLE progress_learn (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id UUID NOT NULL REFERENCES users(id),
-  lesson_id VARCHAR(255) NOT NULL,
-  status VARCHAR(50),                      -- 'not_started', 'in_progress', 'completed'
-  completed_at TIMESTAMP,
-  updated_at TIMESTAMP DEFAULT NOW(),
-  
-  UNIQUE(user_id, lesson_id),
-  INDEX user_status_idx ON progress_learn(user_id, status)
-);
-```
-
-**Purpose**: Track learning progress per lesson
-
----
-
-### Projects
-
-```sql
-CREATE TABLE projects (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id UUID NOT NULL REFERENCES users(id),
-  name VARCHAR(255) NOT NULL,
-  path VARCHAR(1024),
-  synced_at TIMESTAMP,
-  created_at TIMESTAMP DEFAULT NOW(),
-  is_deleted BOOLEAN DEFAULT FALSE,
-  
-  INDEX user_projects_idx ON projects(user_id, is_deleted)
-);
-```
-
-**Purpose**: Store user's synced quantum projects
+> **Known discrepancy (for the maintainers to resolve):** the route code and the migrations disagree on some column names, so a database built **only** from the migrations is missing columns the code uses. Not found in any migration:
+>
+> | Code reads / writes | Migration defines instead |
+> |---------------------|---------------------------|
+> | `api_keys.key_hash`, `api_keys.revoked` (`apiKeys.js`, `ai.js`) | `api_keys.secret_key`, `api_keys.key_hint` |
+> | `projects.owner_id` (`projects.js`) | `projects.user_id` |
+> | `analytics_events.event_metadata` (`analytics.js`) | `analytics_events.payload` |
+>
+> The original development database presumably had these columns added by hand. On a fresh database, the API-keys, Chat, Projects and Analytics endpoints are likely to fail until a migration reconciles them; verify before relying on them. This is a documentation finding only; no code or migration was changed.
 
 ---
 
@@ -506,115 +446,71 @@ CREATE TABLE projects (
 
 ### UserService
 
-**File**: `src/services/UserService.js`
+**File**: `src/services/UserService.js` (default export: a singleton)
 
-```typescript
-export class UserService {
-  // User CRUD
-  async createUser(keycloakId, email, name)
-  async getUser(userId)
-  async updateUser(userId, updates)
-  
-  // Sync operations
-  async syncUserWithKeycloak(keycloakId, keycloakUserData)
-  
-  // Settings
-  async getSettings(userId)
-  async updateSettings(userId, settings)
+```javascript
+class UserService {
+  async upsertUser(kauthData)   // insert-or-update from Keycloak token content (sub, email, name, preferred_username)
+  async getUserBySub(sub)       // non-deleted user by Keycloak id
 }
 ```
 
-**Usage**:
+`ensureUser` middleware calls `upsertUser` and puts the row on `req.localUser`, so handlers can use `req.localUser.id` for foreign keys.
+
+### qiskitRunner
+
+**File**: `src/services/qiskitRunner.js`: `callRunner(path, payload, { timeoutMs, res })` (see the circuit section above).
+
+### Encryption
+
+**File**: `src/config/encryption.js`
 
 ```javascript
-const user = await userService.createUser(
-  'keycloak-uuid',
-  'user@example.com',
-  'John Doe'
-);
-```
-
----
-
-### Encryption Service
-
-**File**: `src/services/Encryption.js`
-
-```typescript
-export class EncryptionService {
-  encrypt(plaintext: string): { encrypted: string, iv: string, tag: string }
-  decrypt(encrypted: string, iv: string, tag: string): string
-}
-```
-
-**Usage**:
-
-```javascript
-const { encrypted, iv, tag } = encryptionService.encrypt(apiKey);
-
-// Store
-await db('api_keys').insert({
-  encrypted_key: encrypted,
-  iv,
-  auth_tag: tag
-});
-
-// Retrieve and decrypt
-const key = encryptionService.decrypt(row.encrypted_key, row.iv, row.auth_tag);
+export const Encryption = {
+  encrypt(text),        // -> "iv:authTag:ciphertext" (hex)
+  decrypt(cipherText),  // -> plaintext
+};
 ```
 
 ---
 
 ## 🛡️ Security Architecture
 
-### Authentication Flow
+### Authentication
+
+The Keycloak client is configured `bearer-only` (`src/config/keycloak.js`): the API validates `Authorization: Bearer <jwt>` and never redirects to a login page.
 
 ```
-User has JWT token (from Keycloak via frontend)
+Request includes: Authorization: Bearer <jwt>
     ↓
-Request includes: Authorization: Bearer $JWT_TOKEN
+`protect` (keycloak.protect()) validates the token against the realm
     ↓
-Keycloak Middleware validates:
-    ├─ Signature (using Keycloak's public key)
-    ├─ Expiration
-    ├─ Issuer
-    └─ Audience
-    ↓
-Valid? → req.kauth.grant.access_token populated
-Invalid? → 401 Unauthorized
-    ↓
-Route can access: req.kauth.grant.access_token.content.sub (user ID)
+Valid?   → req.kauth.grant.access_token.content populated (sub, email, ...)
+Invalid / missing / expired → 403 "Access denied" (plain text, not JSON)
 ```
+
+The extension treats both 401 and 403 as "sign in again". There is no server-side token refresh: when the access token expires, the user signs in again.
 
 ### Protected Route Pattern
 
 ```javascript
-router.get('/protected-endpoint', keycloak.protect(), async (req, res, next) => {
-  try {
-    // User ID always available
-    const userId = req.kauth.grant.access_token.content.sub;
-    
-    // Do something with user ID
-    const data = await db('table').where('user_id', userId);
-    
-    res.json(data);
-  } catch (error) {
-    next(error);  // Pass to error handler
-  }
-});
+import { protect } from '../middleware/auth.js';
+import { ensureUser } from '../middleware/ensureUser.js';
+import { catchAsync } from '../middleware/errorHandler.js';
+
+router.get('/protected-endpoint', protect, ensureUser, catchAsync(async (req, res) => {
+  const data = await db('table').where('user_id', req.localUser.id);
+  res.json(data);
+}));
 ```
 
-### Token Refresh
+### Network Exposure and Secrets
 
-Tokens have expiration (typically 1 hour). Before calling external APIs, check expiration:
-
-```javascript
-if (req.kauth.grant.isExpired()) {
-  await req.kauth.grant.refresh();
-}
-
-// Now req.kauth.grant.access_token is fresh
-```
+- **Everything binds to localhost.** `docker-compose.yml` publishes PostgreSQL (5432), Redis (6379), Keycloak (8080) and the qiskit-runner (5001) on `127.0.0.1` only, and the API listens on `HOST` (default `127.0.0.1`).
+- **The qiskit-runner executes arbitrary Python** and has no authentication. It is sandboxed (subprocess, read-only container filesystem, 1 CPU / 1 GB limits, `no-new-privileges`), but it must never be exposed to a network.
+- Secrets live in `.env` (git-ignored; `.env.example` has placeholders only): `ENCRYPTION_KEY`, `SESSION_SECRET`, `KEYCLOAK_CLIENT_SECRET`, and the Postgres / Keycloak admin passwords read by `docker-compose.yml`. Set `SESSION_SECRET`: the code falls back to a fixed built-in string when it is unset.
+- The session cookie is `httpOnly` with `secure: false`, which is right for plain-HTTP localhost; set it to `true` behind HTTPS if the API is ever deployed beyond a single machine.
+- CORS reflects any origin with credentials allowed (`origin: true`). This relies on the API being reachable only from localhost; tighten it before exposing the API.
 
 ---
 
@@ -645,6 +541,8 @@ All Errors
 - Body-parser errors on any route get codes too: too large → `413 PAYLOAD_TOO_LARGE`, malformed JSON → `400 VALIDATION_ERROR`.
 - Node system error codes (`ECONNREFUSED`, …) are never exposed as `code`.
 - A request whose client disconnected (`CLIENT_CLOSED`) gets no response and is not logged.
+
+Authentication failures are the exception: `keycloak-connect` answers a missing or invalid token with a plain-text **403** ("Access denied") before the handler runs, so clients must treat 401 and 403 alike.
 
 ### Throwing Errors
 
@@ -677,18 +575,7 @@ throw new Error('Database connection failed');
 
 ### Database Connection Pooling
 
-Knex.js manages connection pool automatically:
-
-```javascript
-const db = knex({
-  client: 'pg',
-  connection: { ... },
-  pool: {
-    min: 2,
-    max: 10   // Adjust based on load
-  }
-});
-```
+Knex.js manages the connection pool. `src/config/db.js` builds the instance from `knexfile.js` without a `pool` override, so Knex's defaults apply (for PostgreSQL: 2 to 10 connections). Add a `pool` entry to `knexfile.js` if you need different limits.
 
 ### Query Optimization
 
@@ -711,26 +598,9 @@ const [users, projects] = await Promise.all([
 ]);
 ```
 
-### Caching with Redis
+### Caching
 
-```javascript
-import redis from 'redis';
-
-const cacheKey = `user:${userId}:profile`;
-const ttl = 3600;  // 1 hour
-
-// Check cache first
-let user = await redis.get(cacheKey);
-if (user) return JSON.parse(user);
-
-// Cache miss: fetch from DB
-user = await db('users').where('id', userId).first();
-
-// Store in cache
-await redis.setEx(cacheKey, ttl, JSON.stringify(user));
-
-return user;
-```
+There is no application-level cache today. Redis is used only for sessions (`connect-redis`).
 
 ### Request Timeout
 
@@ -787,14 +657,14 @@ Keycloak issues JWT token
     ↓
 Frontend includes token in requests
     ↓
-Backend validates token with Keycloak's public key
+Backend validates the token (bearer-only client, `src/config/keycloak.js`)
     ↓
-Backend extracts user ID from token
+`ensureUser` upserts the Keycloak user into `users` (created on first request)
     ↓
-Backend checks user exists in DB (create if first login)
-    ↓
-Allow request to proceed
+Handler runs with req.kauth (token claims) and req.localUser (database row)
 ```
+
+Setup requirements (README, "Keycloak setup"): a realm (`KEYCLOAK_REALM`), a confidential client (`KEYCLOAK_CLIENT_ID`, with a secret in `KEYCLOAK_CLIENT_SECRET` and Standard flow enabled), and the redirect URI `http://localhost:3000/api/auth/callback`. `KEYCLOAK_URL` is the Keycloak base URL without `/auth` (for example `http://localhost:8080`). Keycloak runs in `start-dev` mode with its data in the `keycloak` database of the Postgres container.
 
 ---
 
@@ -826,10 +696,7 @@ Session Management:
   User makes request → Session retrieved from Redis
   User logout → Session deleted from Redis
   
-Caching:
-  First request → Query database → Store result in Redis
-  Next request → Return from Redis (faster)
-  TTL expires → Cache invalidated
+Redis is used for sessions only (`REDIS_URL`); no data is cached.
 ```
 
 ---
@@ -838,12 +705,12 @@ Caching:
 
 - **README.md** — User-facing documentation
 - **CONTRIBUTING.md** — Contribution guidelines
-- Parent directory:
-  - **API_DOCUMENTATION.md** — Complete API reference
-  - **ARCHITECTURE.md** — System-wide architecture
-  - **DEPLOYMENT.md** — Deployment procedures
+- **.env.example** — Every environment variable, with placeholders
+- **docker-compose.yml** — PostgreSQL, Redis, Keycloak, qiskit-runner (all bound to `127.0.0.1`)
+- **../quantum-studio/FRONTEND_ARCHITECTURE.md** — The VS Code extension
+- Maintainers' planning documents (not in this repository): `docs/planning/UI_DESIGN_SPEC.md` (UI and API specification)
 
 ---
 
-**Last Updated**: 2026-11-07  
+**Last Updated**: 2026-11-08  
 **Status**: Current

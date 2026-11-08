@@ -53,13 +53,13 @@ The backend coordinates between:
 - OpenID Connect (OIDC) via Keycloak
 - JWT bearer token validation on protected routes
 - Session management with Redis
-- Secure token storage and refresh handling
+- The VS Code extension keeps the token in VS Code's SecretStorage; sign in again when it expires
 
 ### Circuit Extraction
-- Proxy endpoint to qiskit-runner container
-- Supports Qiskit 1.0+ circuits
-- Extracts metadata: qubit count, gate count, QASM representation
-- Error handling for invalid code, timeouts, missing dependencies
+- Proxy endpoints to the qiskit-runner container (Qiskit 2.6.2 / Aer 0.18.2, pinned)
+- `extract`: per-circuit metadata (qubits, gates, depth, QASM, text drawing, ...)
+- Analysis: `simulate`, `statevector`, `noise` and `optimize`
+- Per-user rate limits, structured error codes, timeouts for invalid code and slow runs
 
 ### AI Chat Integration
 - Context-aware Gemini chat proxy
@@ -251,28 +251,24 @@ quantum-studio-backend/
 ├── src/
 │   ├── index.js                    # Entry point
 │   ├── config/
-│   │   ├── keycloak.js             # Keycloak + session setup
-│   │   └── database.js             # Knex connection
+│   │   ├── keycloak.js             # Keycloak + Redis session setup
+│   │   ├── db.js                   # Knex connection
+│   │   └── encryption.js           # AES-256-GCM helpers
 │   ├── middleware/
-│   │   ├── errorHandler.js         # Global error handling
-│   │   └── auth.js                 # Auth helpers
-│   ├── routes/
-│   │   ├── auth.js                 # Authentication
-│   │   ├── circuit.js              # Circuit extraction
-│   │   ├── ai.js                   # AI chat
-│   │   ├── users.js                # User management
-│   │   ├── apiKeys.js              # API key storage
-│   │   ├── practice.js             # Exercise tracking
-│   │   ├── progress.js             # Progress sync
-│   │   ├── projects.js             # Project management
-│   │   ├── challenges.js           # Daily challenges
-│   │   └── analytics.js            # Usage analytics
+│   │   ├── errorHandler.js         # AppError, global error handling
+│   │   ├── auth.js                 # protect, getUser
+│   │   ├── ensureUser.js           # Upserts the Keycloak user
+│   │   └── rateLimit.js            # Circuit endpoint rate limits
+│   ├── routes/                     # auth, circuit, ai, users, apiKeys, practice,
+│   │                               # progress, projects, challenges, analytics
 │   ├── services/
-│   │   ├── UserService.js          # User CRUD
-│   │   └── Encryption.js           # AES-256-GCM
+│   │   ├── UserService.js          # User upsert / lookup
+│   │   └── qiskitRunner.js         # Client for the qiskit-runner
 │   └── models/
 │       └── migrations/             # Knex migrations
-├── qiskit-runner/                  # Docker container
+├── qiskit-runner/                  # Dockerised Qiskit service (Flask)
+├── db/init/                        # SQL run on first Postgres start
+├── .env.example
 ├── package.json
 ├── knexfile.js
 ├── docker-compose.yml
@@ -291,12 +287,21 @@ quantum-studio-backend/
 | `/api/auth/callback` | GET | No | OAuth2 callback |
 | `/api/auth/logout` | GET | No | Logout + Keycloak redirect |
 | `/api/auth/me` | GET | JWT | Get current user profile |
+| `/api/auth/token` | GET | JWT | Return the current access token |
 
-### Circuit Extraction
+A request without a valid token to a protected route gets a plain-text **403**.
+
+### Circuit Extraction and Analysis
 
 | Endpoint | Method | Auth | Purpose |
 |----------|--------|------|---------|
 | `/api/circuit/extract` | POST | JWT | Extract circuits from Python code |
+| `/api/circuit/simulate` | POST | JWT | Run shots on the Aer simulator |
+| `/api/circuit/statevector` | POST | JWT | Final statevector |
+| `/api/circuit/noise` | POST | JWT | Simulate under a noise model |
+| `/api/circuit/optimize` | POST | JWT | Transpile at optimization level 0–3 |
+
+Errors use the envelope `{ "status": "fail" | "error", "error": "...", "code": "..." }`. Details of each request body are in `BACKEND_ARCHITECTURE.md`.
 
 **Request**:
 ```json
@@ -322,8 +327,9 @@ quantum-studio-backend/
 
 | Endpoint | Method | Auth | Purpose |
 |----------|--------|------|---------|
-| `/api/users/profile` | GET/PUT | JWT | Get or update profile |
-| `/api/users/settings` | GET/PUT | JWT | Get or update settings |
+| `/api/users/me` | GET | JWT | Get current user |
+| `/api/users` | POST | JWT | Create or merge a user |
+| `/api/users/:id` | DELETE | JWT | Soft-delete yourself (or admin) |
 
 ### API Keys
 
@@ -338,57 +344,14 @@ quantum-studio-backend/
 | Endpoint | Method | Auth | Purpose |
 |----------|--------|------|---------|
 | `/api/practice` | POST/GET | JWT | Submit attempt / get history |
-| `/api/progress/lessons` | GET | JWT | Get lesson progress |
+| `/api/progress/learn` | GET/POST | JWT | Get / mark completed lessons |
 | `/api/challenges/daily` | GET | JWT | Get daily challenge |
 
 ---
 
 ## 🗄️ Database
 
-### Key Tables
-
-```sql
--- Core user records synced from Keycloak
-CREATE TABLE users (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  keycloak_id VARCHAR(255) UNIQUE NOT NULL,
-  email VARCHAR(255),
-  display_name VARCHAR(255),
-  created_at TIMESTAMP DEFAULT NOW(),
-  is_deleted BOOLEAN DEFAULT FALSE
-);
-
--- AES-256-GCM encrypted API keys
-CREATE TABLE api_keys (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id UUID NOT NULL REFERENCES users(id),
-  provider VARCHAR(50) NOT NULL,
-  encrypted_key TEXT NOT NULL,
-  model VARCHAR(100),
-  created_at TIMESTAMP DEFAULT NOW(),
-  is_deleted BOOLEAN DEFAULT FALSE
-);
-
--- Exercise submission history
-CREATE TABLE practice_attempts (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id UUID NOT NULL REFERENCES users(id),
-  exercise_id VARCHAR(255) NOT NULL,
-  domain_id VARCHAR(100),
-  success BOOLEAN,
-  created_at TIMESTAMP DEFAULT NOW()
-);
-
--- Lesson completion progress
-CREATE TABLE progress_learn (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id UUID NOT NULL REFERENCES users(id),
-  domain_id VARCHAR(100) NOT NULL,
-  lesson_id VARCHAR(255) NOT NULL,
-  completed_at TIMESTAMP DEFAULT NOW(),
-  UNIQUE(user_id, domain_id, lesson_id)
-);
-```
+The application database is `project_ext` (created by `db/init/01-create-app-db.sql`, see [Database init](#5-database-init)). The tables (users, api_keys, projects, practice_attempts, progress_learn, progress_exercise, user_daily_activity, user_struggle_log, analytics_events) are created by the Knex migrations in `src/models/migrations/`. See `BACKEND_ARCHITECTURE.md` for a column summary and for a known mismatch between some route code and the migrations.
 
 ### Migrations
 
@@ -472,15 +435,15 @@ Another program is using 5432, 6379, 8080, 5001 or 3000. Stop it, or change the 
 
 ## 📞 Support
 
-Contact: `support@quantumstudio.dev`
+`TODO(maintainer): confirm a support contact (the previous address, support@quantumstudio.dev, could not be verified).`
 
 ---
 
 ## 📄 License
 
-[Specify your license here]
+`TODO(maintainer): choose a license and add a LICENSE file.`
 
 ---
 
-**Last Updated**: 2026-09-26  
+**Last Updated**: 2026-11-08  
 **Status**: Active Development
