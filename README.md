@@ -225,7 +225,7 @@ curl http://localhost:3000/health
 # {"status":"ok","timestamp":"..."}
 
 curl http://localhost:5001/health
-# {"status":"ok","qiskit":"2.6.2","python":"3.12.16"}
+# {"status":"ok","qiskit":"2.6.2","python":"3.12.16","pool":{"ready":true,"inFlight":0,"max":4,"preloaded":[...]}}
 ```
 
 Then open the Quantum Studio extension in VS Code and sign in with the user from step 7.
@@ -389,7 +389,11 @@ Optional: `CORS_ORIGINS`, a comma-separated list of browser origins allowed to c
 
 ### Tuning the Qiskit runner
 
-CPU, memory, qubit caps and runner timeouts are set in `docker-compose.yml` under `qiskit-runner` (`cpus`, `memory`, `MAX_SIM_QUBITS`, `MAX_SV_QUBITS`, `EXEC_TIMEOUT`, `ANALYZE_TIMEOUT`). Simulation runs on your own machine and can keep a CPU core busy; see the *Limitations* section of the frontend README. After editing, apply the change with `docker compose --profile qiskit up -d qiskit-runner`.
+CPU, memory, qubit caps, runner timeouts and concurrency are set in `docker-compose.yml` under `qiskit-runner` (`cpus`, `memory`, `MAX_SIM_QUBITS`, `MAX_SV_QUBITS`, `EXEC_TIMEOUT`, `ANALYZE_TIMEOUT`, `MAX_CONCURRENT_JOBS`). Simulation runs on your own machine and can keep a CPU core busy; see the *Limitations* section of the frontend README. After editing, apply the change with `docker compose --profile qiskit up -d qiskit-runner`.
+
+`MAX_CONCURRENT_JOBS` (default `4`) is how many requests the runner executes at once. Qiskit is loaded once at start-up and each request runs in a fresh process forked from it. When every slot is busy, a request waits up to 2 seconds, then gets `503 RUNNER_BUSY` with `Retry-After: 1`; the extension treats that as a temporary error. More slots need more CPU and memory: raise `cpus` and `memory` with it.
+
+The container can run at most 256 processes and threads together (`pids` under `deploy.resources.limits`), which stops runaway process creation in user code. The limit counts threads, and each simulation uses about one thread per CPU core, so raise it if you raise `MAX_CONCURRENT_JOBS` or run on a machine with many cores.
 
 ---
 

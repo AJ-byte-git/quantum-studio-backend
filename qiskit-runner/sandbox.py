@@ -3,13 +3,16 @@ sandbox — shared helpers for the qiskit-runner subprocess scripts
 ==================================================================
 
 Used by ``circuit_extractor.py`` (``/extract``) and ``circuit_analyzer.py``
-(``/simulate``, ``/statevector``, ``/noise``, ``/optimize``). Both scripts run
-in a short-lived subprocess started by ``app.py``; nothing here is imported by
-the Flask process itself.
+(``/simulate``, ``/statevector``, ``/noise``, ``/optimize``). Both run in a
+short-lived job process forked from the warm pool (``pool.py`` / ``job.py``),
+or as standalone scripts for debugging; nothing here is imported by the Flask
+process itself.
 
 Responsibilities
 ----------------
-- ``protect_stdout()``  keep user ``print()`` output (Python *and* C level) out
+- ``isolate_stdio()``   in a job process: point fd 0/1 at /dev/null and fd 2
+  at the parent's pipe, so user output (Python *and* C level) reaches nothing.
+- ``protect_stdout()``  standalone scripts: keep user ``print()`` output out
   of the JSON channel on stdout.
 - ``run_user_code()``   execute the user's source in a fresh namespace and turn
   every failure into a ``SandboxError`` with a machine-readable code.
@@ -44,6 +47,25 @@ class SandboxError(Exception):
 # ─────────────────────────────────────────────────────────────────────────────
 # Output channel
 # ─────────────────────────────────────────────────────────────────────────────
+
+def isolate_stdio(stderr_fd: int):
+    """
+    fd-level output protection for a job process (``job.py``).
+
+    The JSON result travels through its own pipe, so fd 1 has no reader:
+    point fd 0 and fd 1 at /dev/null, so nothing the user code does, including
+    writes from C extensions or ``os.write(1, …)``, reaches anything. fd 2
+    becomes *stderr_fd*, the parent's pipe, so crashes still reach ``app.py``
+    for diagnostics (as with the V1 subprocess) instead of the container log.
+    """
+    sys.stdout.flush()
+    sys.stderr.flush()
+    devnull = os.open(os.devnull, os.O_RDWR)
+    os.dup2(devnull, 0)
+    os.dup2(devnull, 1)
+    os.close(devnull)
+    os.dup2(stderr_fd, 2)
+
 
 def protect_stdout():
     """

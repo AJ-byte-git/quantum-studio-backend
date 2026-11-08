@@ -16,39 +16,43 @@ HTTP endpoints that the Quantum Studio backend proxies to (spec §12):
         Failure: { success: false, error, code }        (see circuit_analyzer.py)
 
     GET /health
-        Returns: { "status": "ok", "qiskit": "<version>", "python": "<version>" }
+        Returns: { "status": "ok", "qiskit": "<version>", "python": "<version>",
+                   "pool": { "ready", "preloaded": [...], "inFlight", "max" } }
 
 Error codes → HTTP status: VALIDATION_ERROR 400, CIRCUIT_NOT_FOUND 404,
 PAYLOAD_TOO_LARGE 413, EXECUTION_ERROR / EXECUTION_TIMEOUT /
-UNSUPPORTED_CIRCUIT / LIMIT_EXCEEDED / NO_CIRCUITS 422, anything else 500
-INTERNAL_ERROR.
+UNSUPPORTED_CIRCUIT / LIMIT_EXCEEDED / NO_CIRCUITS 422, RUNNER_BUSY 503
+(with ``Retry-After: 1``), anything else 500 INTERNAL_ERROR.
 
 Security notes
 --------------
-- User code runs in a **subprocess** (its own process group) with a timeout:
-  ``EXEC_TIMEOUT`` (5s) for /extract, ``ANALYZE_TIMEOUT`` (20s) for analysis.
-  Never in-process ``exec()``, so runaway code cannot crash a Flask worker.
-- The subprocess gets a stripped environment. Limits it needs
-  (``MAX_SIM_QUBITS``, ``MAX_SV_QUBITS``) are passed on stdin.
+- User code runs in a **brand-new process** forked from a warm forkserver
+  that has Qiskit imported (``pool.py``, ``job.py``; V2 spec §2.2). Each
+  process serves one request and exits; it runs in its own process group,
+  which is killed when the job ends or times out: ``EXEC_TIMEOUT`` (5s) for
+  /extract, ``ANALYZE_TIMEOUT`` (20s) for analysis. Never in-process
+  ``exec()``, so runaway code cannot crash the Flask worker.
+- At most ``MAX_CONCURRENT_JOBS`` (4) jobs run at once. A request waits up to
+  2s for a slot, then gets 503 RUNNER_BUSY.
+- The job process resets its environment to a stripped one. Limits it needs
+  (``MAX_SIM_QUBITS``, ``MAX_SV_QUBITS``) travel in the job payload.
 - The Docker container provides the outer isolation layer (memory cap, CPU
   limit, read-only filesystem).
 - This service should ONLY be reachable from the backend; it is NOT exposed
   to the internet.
 """
 
-import json
 import math
 import os
 import re
 import signal
-import subprocess
 import sys
-import time
+import threading
 from importlib.metadata import version as pkg_version
 
 from flask import Flask, jsonify, request
 
-import qiskit
+from pool import RunnerBusy, WarmPool
 
 app = Flask(__name__)
 # Hard cap on request bodies. 100,000 characters of code can grow to several
@@ -61,6 +65,8 @@ EXEC_TIMEOUT = int(os.environ.get("EXEC_TIMEOUT", "5"))         # /extract, seco
 ANALYZE_TIMEOUT = int(os.environ.get("ANALYZE_TIMEOUT", "20"))  # analysis, seconds
 MAX_SIM_QUBITS = int(os.environ.get("MAX_SIM_QUBITS", "20"))
 MAX_SV_QUBITS = int(os.environ.get("MAX_SV_QUBITS", "16"))
+MAX_CONCURRENT_JOBS = max(1, int(os.environ.get("MAX_CONCURRENT_JOBS", "4")))
+SLOT_WAIT_S = 2   # V2 spec §12 GA-1: wait up to 2s for a job slot, then 503 RUNNER_BUSY
 
 MAX_CODE_CHARS = 100_000
 MAX_SHOTS = 100_000
@@ -68,12 +74,9 @@ MAX_SAFE_INT = 2**53 - 1   # seeds must survive a round trip through JavaScript
 NOISE_MODELS = ("depolarizing", "bit_flip", "phase_flip", "thermal_relaxation", "readout")
 CIRCUIT_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-EXTRACTOR_SCRIPT = os.path.join(HERE, "circuit_extractor.py")
-ANALYZER_SCRIPT = os.path.join(HERE, "circuit_analyzer.py")
-
-QISKIT_VERSION = qiskit.__version__
-# Read from package metadata so the Flask workers don't have to import Aer.
+# Read from package metadata: the Flask process never imports Qiskit itself
+# (only the forkserver and the job processes do).
+QISKIT_VERSION = pkg_version("qiskit")
 AER_VERSION = pkg_version("qiskit-aer")
 
 STATUS_BY_CODE = {
@@ -87,73 +90,84 @@ STATUS_BY_CODE = {
     "NO_CIRCUITS": 422,
 }
 
-SUBPROCESS_ENV = {
+# The job process's whole environment (the same stripped set the V1 subprocess got).
+JOB_ENV = {
     "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin"),
     "HOME": "/tmp",
     "PYTHONDONTWRITEBYTECODE": "1",
     "PYTHONUNBUFFERED": "1",
 }
 
+POOL = WarmPool(max_jobs=MAX_CONCURRENT_JOBS, wait_s=SLOT_WAIT_S, env=JOB_ENV)
 
-# ── Subprocess runner ─────────────────────────────────────────────────────────
-
-def _kill_group(proc):
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        pass
+# Start the forkserver (imports Qiskit, ~1s) at worker start rather than on the
+# first request. Skipped in job processes that re-import this file as
+# __mp_main__ (only when it is run directly as the dev server).
+if __name__ != "__mp_main__":
+    threading.Thread(target=POOL.warm_up, name="pool-warm-up", daemon=True).start()
 
 
-def _run_script(script_path: str, stdin_text: str, timeout: int):
+# ── Job runner ────────────────────────────────────────────────────────────────
+
+def _run_job(kind: str, payload, timeout: int):
     """
-    Run *script_path* with *stdin_text* on stdin and parse its JSON stdout.
-
-    Returns ``(http_status, body)``. The body is the script's JSON, or a
-    ``{ success: false, error, code }`` object for timeouts and crashes.
+    Run one job in the warm pool. Returns ``(http_status, body, elapsed_ms)``.
+    The body is the job's JSON, or a ``{ success: false, error, code }`` object
+    for timeouts and crashes. Raises ``RunnerBusy`` when no slot frees up.
     """
-    proc = subprocess.Popen(
-        [sys.executable, script_path],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=SUBPROCESS_ENV,
-        cwd=HERE,
-        start_new_session=True,   # own process group: a timeout kills user-spawned children too
-    )
-    try:
-        stdout, stderr = proc.communicate(stdin_text, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        _kill_group(proc)
-        proc.communicate()
+    out = POOL.run(kind, payload, timeout)
+    if out.timed_out:
         return 422, {
             "success": False,
             "error": f"Execution timed out (>{timeout}s). Your code may contain an infinite loop.",
             "code": "EXECUTION_TIMEOUT",
-        }
-    finally:
-        _kill_group(proc)  # reap anything the user code left running
+        }, out.elapsed_ms
 
-    body = None
-    if stdout:
-        try:
-            body = json.loads(stdout)
-        except json.JSONDecodeError:
-            body = None
-
+    body = out.result
     if isinstance(body, dict) and body.get("success") is True:
-        return 200, body
+        return 200, body, out.elapsed_ms
     if isinstance(body, dict) and body.get("code") in STATUS_BY_CODE:
-        return STATUS_BY_CODE[body["code"]], body
+        return STATUS_BY_CODE[body["code"]], body, out.elapsed_ms
     if isinstance(body, dict) and body.get("error"):
-        return 500, {**body, "code": "INTERNAL_ERROR"}
+        return 500, {**body, "code": "INTERNAL_ERROR"}, out.elapsed_ms
 
-    snippet = (stderr or "")[-500:]
-    return 500, {
-        "success": False,
-        "error": f"Runner script failed (exit {proc.returncode}): {snippet}",
-        "code": "INTERNAL_ERROR",
-    }
+    if out.exitcode is not None and out.exitcode < 0:
+        # Killed by a signal (segfault, abort, out of memory…): caused by the
+        # user code, so a 422 like any other execution error. Deliberate change
+        # from V1, which reported a 500 (or, for a segfault, a timeout).
+        return 422, {
+            "success": False, "error": _crash_message(-out.exitcode), "code": "EXECUTION_ERROR",
+        }, out.elapsed_ms
+
+    if out.start_error:
+        error = f"Could not start a runner process: {out.start_error}"
+    elif out.pool_lost:
+        error = "The runner's process pool restarted while this job was running. Try again."
+    else:
+        error = f"Runner script failed (exit {out.exitcode}): {out.stderr}"
+    return 500, {"success": False, "error": error, "code": "INTERNAL_ERROR"}, out.elapsed_ms
+
+
+def _crash_message(signum: int) -> str:
+    try:
+        name = signal.strsignal(signum) or f"signal {signum}"
+    except ValueError:
+        name = f"signal {signum}"
+    message = f"Your code crashed the Python process (signal {signum}, {name[:1].lower()}{name[1:]})."
+    if signum == signal.SIGKILL:
+        message += " It may have run out of memory."
+    return message
+
+
+def _busy_response(body_extra=None):
+    """503 RUNNER_BUSY (V2 spec §2.2): every job slot stayed taken for SLOT_WAIT_S."""
+    response = jsonify({
+        "success": False, **(body_extra or {}),
+        "error": "Runner busy, try again.", "code": "RUNNER_BUSY",
+    })
+    response.status_code = 503
+    response.headers["Retry-After"] = "1"
+    return response
 
 
 # ── Validation ────────────────────────────────────────────────────────────────
@@ -291,6 +305,7 @@ def health():
         "status": "ok",
         "qiskit": QISKIT_VERSION,
         "python": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+        "pool": POOL.health(),
     })
 
 
@@ -298,7 +313,7 @@ def health():
 def extract():
     """
     Extract quantum circuits and their metrics from user code (spec §12.3).
-    The raw source goes to circuit_extractor.py on stdin.
+    A job process runs circuit_extractor.run_extraction() on the raw source.
     """
     try:
         code = _require_code(_require_body())
@@ -307,7 +322,10 @@ def extract():
             "success": False, "circuits": [], "error": exc.message, "code": exc.code,
         }), STATUS_BY_CODE[exc.code]
 
-    status, body = _run_script(EXTRACTOR_SCRIPT, code, EXEC_TIMEOUT)
+    try:
+        status, body, _elapsed_ms = _run_job("extract", code, EXEC_TIMEOUT)
+    except RunnerBusy:
+        return _busy_response({"circuits": []})
     if status != 200:
         body.setdefault("circuits", [])
     return jsonify(body), status
@@ -323,17 +341,18 @@ def _analysis_route(op: str):
         return jsonify({"success": False, "error": exc.message, "code": exc.code}), \
             STATUS_BY_CODE[exc.code]
 
-    payload = json.dumps({
+    payload = {
         "op": op,
         "code": code,
         "circuit": circuit,
         "params": params,
         "limits": {"maxSimQubits": MAX_SIM_QUBITS, "maxSvQubits": MAX_SV_QUBITS},
-    })
+    }
 
-    started = time.monotonic()
-    status, out = _run_script(ANALYZER_SCRIPT, payload, ANALYZE_TIMEOUT)
-    elapsed_ms = int((time.monotonic() - started) * 1000)
+    try:
+        status, out, elapsed_ms = _run_job("analyze", payload, ANALYZE_TIMEOUT)
+    except RunnerBusy:
+        return _busy_response()
 
     if status != 200:
         return jsonify(out), status

@@ -4,7 +4,8 @@
 # Lightweight Python container that:
 #   1. Receives user Python code via HTTP POST (/extract, /simulate,
 #      /statevector, /noise, /optimize)
-#   2. Executes it in an isolated subprocess (sandbox.py)
+#   2. Executes it in a fresh process forked from a warm forkserver that has
+#      Qiskit preloaded (pool.py, job.py, sandbox.py); one process per request
 #   3. /extract: returns QASM, a text drawing and metrics per QuantumCircuit
 #      (circuit_extractor.py); analysis routes run Aer / quantum_info /
 #      transpiler operations on one circuit (circuit_analyzer.py)
@@ -50,7 +51,7 @@ RUN groupadd --gid 1000 runner && \
 WORKDIR /app
 
 # Copy application code
-COPY sandbox.py circuit_extractor.py circuit_analyzer.py ./
+COPY sandbox.py circuit_extractor.py circuit_analyzer.py job.py pool.py ./
 COPY app.py .
 
 # Own everything by the non-root user
@@ -64,14 +65,25 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
 
 EXPOSE 5001
 
-# Run with gunicorn: 2 workers x 2 threads (gthread). Analysis requests block a
-# thread for up to ANALYZE_TIMEOUT (20s); threads keep /extract responsive
-# meanwhile. The 60s worker timeout is a backstop above the subprocess timeouts.
-CMD ["gunicorn", \
+# Run with gunicorn: 1 worker x 16 threads (gthread).
+# - One worker process: every worker would start its own forkserver (Qiskit
+#   imported again, ~90 MB more), and MAX_CONCURRENT_JOBS is a semaphore inside
+#   the process, so a single worker makes it the limit for the whole container.
+# - 16 threads: up to MAX_CONCURRENT_JOBS (4) threads run jobs; the others wait
+#   up to 2s for a slot (then 503 RUNNER_BUSY) or answer /health. With fewer
+#   threads, a burst would queue inside gunicorn *before* reaching the
+#   semaphore and wait longer than 2s; an idle thread costs almost nothing.
+# - The 60s worker timeout stays as a backstop for a stuck worker process;
+#   jobs are bounded by EXEC_TIMEOUT / ANALYZE_TIMEOUT in pool.py.
+# - "python -m gunicorn", not the gunicorn script: multiprocessing re-runs the
+#   parent's __main__ *script* in every forked job process; a "-m pkg.__main__"
+#   main is skipped, so a job pays only for its own work.
+# - No --preload: the forkserver must be started by the worker that uses it.
+CMD ["python", "-m", "gunicorn", \
      "--bind", "0.0.0.0:5001", \
      "--worker-class", "gthread", \
-     "--workers", "2", \
-     "--threads", "2", \
+     "--workers", "1", \
+     "--threads", "16", \
      "--timeout", "60", \
      "--access-logfile", "-", \
      "--error-logfile", "-", \
