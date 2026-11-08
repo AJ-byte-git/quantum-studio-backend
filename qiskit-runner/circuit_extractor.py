@@ -10,6 +10,8 @@ objects, and produces for each one:
 2. **Qiskit text draw** — ``qc.draw(output='text')``, always accurate, handles
    every circuit type including classical control flow.
 3. **Metrics** — spec §3 / §12.3 (depth, T count, 2-qubit gates, …).
+4. **Source lines** — ``lines``, the user-code line that produced each
+   instruction (V2 spec §3; ``sandbox.instruction_lines``).
 
 ``app.py`` calls ``run_extraction()`` inside a job process forked from the
 warm pool (``pool.py`` / ``job.py``). It can also be run standalone for
@@ -37,7 +39,10 @@ Output Schema
                 "numClbits":       int,
                 "unusedQubits":    [int],
                 "hasMeasurements": bool,
-                "ops":             { name: count }
+                "ops":             { name: count },
+                "lines":           [ { "line": int, "callLines": [int] } | null ],
+                                                 # parallel to qc.data; callLines = every
+                                                 # <user_code> frame, innermost first
             },
             ...
         ],
@@ -52,7 +57,9 @@ import sys
 
 from qiskit.qasm2 import dumps as qasm2_dumps
 
-from sandbox import SandboxError, circuit_stats, find_circuits, protect_stdout, run_user_code
+from sandbox import (
+    SandboxError, circuit_stats, find_circuits, instruction_lines, protect_stdout, run_user_code,
+)
 
 
 def _failure(code: str, message: str) -> dict:
@@ -62,7 +69,7 @@ def _failure(code: str, message: str) -> dict:
 def extract_circuits(code: str) -> dict:
     """Run *code*, then describe every ``QuantumCircuit`` it defines."""
     try:
-        namespace = run_user_code(code)
+        namespace = run_user_code(code, track_lines=True)
     except SandboxError as exc:
         return _failure(exc.code, exc.message)
 
@@ -83,6 +90,10 @@ def extract_circuits(code: str) -> dict:
         if qasm_str is None and text_draw is None:
             continue
 
+        try:
+            lines = instruction_lines(qc)
+        except Exception:  # never fail an extraction over the line data
+            lines = None
         stats = circuit_stats(qc)
         circuits.append({
             "name":            var_name,
@@ -98,6 +109,7 @@ def extract_circuits(code: str) -> dict:
             "unusedQubits":    stats["unusedQubits"],
             "hasMeasurements": stats["hasMeasurements"],
             "ops":             stats["ops"],
+            "lines":           lines,
         })
 
     if not circuits:
