@@ -6,19 +6,21 @@ services:
     restart: always
     environment:
       POSTGRES_DB: keycloak
-      POSTGRES_USER: admin
-      POSTGRES_PASSWORD: admin
+      POSTGRES_USER: ${POSTGRES_USER:-admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-admin}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      # Runs only when the data volume is created for the first time (see README).
+      - ./db/init:/docker-entrypoint-initdb.d:ro
 
   redis:
     image: redis:7
     container_name: redis
     restart: always
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
 
   keycloak:
     image: quay.io/keycloak/keycloak:24.0
@@ -29,12 +31,12 @@ services:
       KC_DB: postgres
       KC_DB_URL_HOST: postgres
       KC_DB_URL_DATABASE: keycloak
-      KC_DB_USERNAME: admin
-      KC_DB_PASSWORD: admin
-      KEYCLOAK_ADMIN: admin
-      KEYCLOAK_ADMIN_PASSWORD: admin
+      KC_DB_USERNAME: ${POSTGRES_USER:-admin}
+      KC_DB_PASSWORD: ${POSTGRES_PASSWORD:-admin}
+      KEYCLOAK_ADMIN: ${KEYCLOAK_ADMIN:-admin}
+      KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:-admin}
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     depends_on:
       - postgres
 
@@ -66,7 +68,7 @@ services:
       - qiskit                    # only `docker compose --profile qiskit up` starts this
     restart: unless-stopped       # auto-restarts with Docker daemon once started
     ports:
-      - "5001:5001"
+      - "127.0.0.1:5001:5001"
     environment:
       EXEC_TIMEOUT: "5"           # seconds per user code execution (/extract)
       ANALYZE_TIMEOUT: "20"       # seconds per analysis run (/simulate, /statevector, /noise, /optimize)

@@ -17,6 +17,9 @@ import circuitRouter from './routes/circuit.js';
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+// Bind to loopback by default so the API is not reachable from the network.
+// Set HOST=0.0.0.0 only when the API runs inside a container.
+const HOST = process.env.HOST || '127.0.0.1';
 
 // ── Core middleware ──
 app.use(cors({ origin: true, credentials: true }));
@@ -68,8 +71,8 @@ async function start() {
   // ── Global error handler ──
   app.use(errorHandler);
 
-  app.listen(PORT, () => {
-    console.log(`[backend] Server running: http://localhost:${PORT}`);
+  app.listen(PORT, HOST, () => {
+    console.log(`[backend] Server running: http://${HOST}:${PORT}`);
     console.log(`[backend] Keycloak: ${process.env.KEYCLOAK_URL} (Realm: ${process.env.KEYCLOAK_REALM})`);
   });
 }
