@@ -361,6 +361,8 @@ npm run migrate:rollback # Roll back the last batch
 npm run migrate:status   # Check status
 ```
 
+**Upgrading an existing database.** `20261108_reconcile_schema_with_code.js` aligns older databases with the column names the API uses (`api_keys.key_hash` / `revoked`, `projects.owner_id`, `analytics_events.event_metadata`). It is idempotent and never drops data, but back up the database first (`pg_dump`), then run `npm run migrate:latest`. Until it has run, the API-key, Chat, Projects and Analytics endpoints fail on a database built from the older migrations.
+
 ---
 
 ## ⚙️ Configuration
@@ -379,8 +381,11 @@ The API refuses to start without these:
 | `KEYCLOAK_REALM` | Keycloak realm name |
 | `KEYCLOAK_CLIENT_ID` | OAuth2 client ID |
 | `ENCRYPTION_KEY` | 64 hex characters (32 bytes) for AES-256-GCM |
+| `SESSION_SECRET` | Signs the session cookie (`openssl rand -hex 32`). Required: there is no built-in default. |
 
-`KEYCLOAK_CLIENT_SECRET`, `SESSION_SECRET`, `HOST`, `PORT`, `QISKIT_RUNNER_URL` and the `DB_*` variables are also read; see `.env.example`. AI provider keys (e.g. Gemini) are not environment variables: each user stores their own in the extension's Settings, and they are saved encrypted.
+Optional: `CORS_ORIGINS`, a comma-separated list of browser origins allowed to call the API (default: empty, so **no** cross-origin access). The VS Code extension calls the API from Node and doesn't need it. Set it only if a browser app must talk to the API directly.
+
+`KEYCLOAK_CLIENT_SECRET`, `HOST`, `PORT`, `QISKIT_RUNNER_URL` and the `DB_*` variables are also read; see `.env.example`. AI provider keys (e.g. Gemini) are not environment variables: each user stores their own in the extension's Settings, and they are saved encrypted.
 
 ### Tuning the Qiskit runner
 

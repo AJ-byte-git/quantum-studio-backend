@@ -36,7 +36,7 @@ For installing and running the backend, see [README.md](README.md). Variables ar
 │    │  └─ Listen on HOST:PORT (default 127.0.0.1:3000)    │
 │    │                                                       │
 │    ├─ Middleware Stack                                   │
-│    │  ├─ CORS                                            │
+│    │  ├─ CORS (only if CORS_ORIGINS is set)              │
 │    │  ├─ JSON Parser (1 MB on /api/circuit, else 100 KB) │
 │    │  ├─ Session Handler                                 │
 │    │  ├─ Keycloak Auth                                   │
@@ -94,7 +94,7 @@ For installing and running the backend, see [README.md](README.md). Variables ar
    └─ process.env.* via 'dotenv/config' (reads .env; see .env.example)
 
 2. Create Express app
-   ├─ CORS (origin reflected, credentials allowed)
+   ├─ CORS: off by default; enabled only for the origins listed in CORS_ORIGINS
    └─ JSON body parsers (1 MB on /api/circuit, default 100 KB elsewhere)
 
 3. async start():
@@ -125,7 +125,7 @@ Knex (`src/config/db.js`) does not connect at boot; the pool opens its first con
 /api/circuit/*      → Extract + analyze (qiskit-runner)
 ```
 
-(`src/routes/announcements.js` exists but is not mounted.)
+(`src/routes/announcements.js` exists but is not mounted. It is dead code: the `announcements` table was dropped on purpose by `20260505_drop_announcements.js` and is not recreated, and the route queries columns, such as `content` and `target_role`, that no migration ever created.)
 
 ### Listening Address
 
@@ -157,7 +157,7 @@ const requiredEnv = ['KEYCLOAK_URL', 'KEYCLOAK_REALM', 'KEYCLOAK_CLIENT_ID', 'EN
 ```
 HTTP Request from Frontend
     ↓
-CORS Middleware
+CORS Middleware (only when CORS_ORIGINS is set)
     ↓
 JSON Parser Middleware
     ├─ Parse body (1 MB limit on /api/circuit, 100 KB otherwise)
@@ -416,29 +416,35 @@ npm run migrate:rollback   # undo the last batch
 
 Connection settings come from `DATABASE_URL`, or `DB_HOST` / `DB_PORT` / `DB_USER` / `DB_PASSWORD` / `DB_NAME` (see `knexfile.js` and `.env.example`).
 
-Tables, as defined by the migrations (the migrations are the source of truth; this is a summary):
+Tables after running **all** migrations (including `20261108_reconcile_schema_with_code.js`). This matches what the route code reads and writes; the migrations are the source of truth, this is a summary:
 
-| Table | Key columns |
-|-------|-------------|
-| `users` | `id` (serial), `keycloak_id` (unique), `email`, `display_name`, `is_deleted`, `created_at`, `updated_at` |
-| `api_keys` | `id`, `user_id`, `label`, `provider`, `model`, `usage_count`, `is_deleted`, timestamps, plus the key columns (see note) |
-| `projects` | `id`, `user_id`, `name`, `description`, `path`, `metadata` (jsonb), `is_deleted`, timestamps |
+| Table | Columns |
+|-------|---------|
+| `users` | `id` (serial), `keycloak_id` (unique), `email`, `display_name` (NOT NULL), `is_deleted`, `created_at`, `updated_at` |
+| `api_keys` | `id`, `user_id`, `label`, `provider`, `model`, `usage_count`, `key_hash` (the AES-256-GCM encrypted key), `revoked`, `is_deleted`, `created_at`, `updated_at`. Legacy `secret_key` and `key_hint` are still present but nullable and never written |
+| `projects` | `id`, `owner_id`, `name`, `description`, `path`, `metadata` (jsonb), `is_deleted`, `created_at`, `updated_at` |
 | `practice_attempts` | `id` (uuid), `user_id`, `exercise_id`, `domain_id`, `passed`, `context_snapshot`, `attempted_at`, `created_at` (full history: one row per attempt) |
-| `progress_learn` | `id` (uuid), `user_id`, `lesson_id`, `domain_id`, `completed_at`; unique per user, lesson and domain |
-| `progress_exercise` | `id` (uuid), `user_id`, `exercise_id`, `domain_id`, `passed`, `total_attempts`, `first_attempted_at`, `completed_at`, `updated_at` |
+| `progress_learn` | `id` (uuid), `user_id`, `lesson_id`, `domain_id`, `completed_at`, `created_at`; unique per user, lesson and domain |
+| `progress_exercise` | `id` (uuid), `user_id`, `exercise_id`, `domain_id`, `passed`, `total_attempts`, `first_attempted_at`, `completed_at`, `updated_at`. Created by a migration but **not used by any route** |
 | `user_daily_activity` | primary key (`user_id`, `activity_date`), `exercises_completed` |
 | `user_struggle_log` | `id` (uuid), `user_id`, `concept_id`, `attempts`, `failures`, `last_attempted_at`; unique per user and concept |
-| `analytics_events` | `id`, `user_id` (nullable), `event_type`, `payload` (jsonb), `created_at` |
+| `analytics_events` | `id`, `user_id` (nullable), `event_type`, `event_metadata` (jsonb), `created_at` |
 
-> **Known discrepancy (for the maintainers to resolve):** the route code and the migrations disagree on some column names, so a database built **only** from the migrations is missing columns the code uses. Not found in any migration:
->
-> | Code reads / writes | Migration defines instead |
-> |---------------------|---------------------------|
-> | `api_keys.key_hash`, `api_keys.revoked` (`apiKeys.js`, `ai.js`) | `api_keys.secret_key`, `api_keys.key_hint` |
-> | `projects.owner_id` (`projects.js`) | `projects.user_id` |
-> | `analytics_events.event_metadata` (`analytics.js`) | `analytics_events.payload` |
->
-> The original development database presumably had these columns added by hand. On a fresh database, the API-keys, Chat, Projects and Analytics endpoints are likely to fail until a migration reconciles them; verify before relying on them. This is a documentation finding only; no code or migration was changed.
+**Which ID goes in `user_id`.** There are no foreign keys. `practice_attempts`, `progress_learn`, `progress_exercise`, `user_daily_activity` and `user_struggle_log` store the Keycloak `sub` (a string). `api_keys.user_id`, `projects.owner_id` and `analytics_events.user_id` store the internal `users.id` (an integer) as a string, because those columns are `varchar(255)`. Compare them with a stringified value, and take care not to mix the two kinds of ID.
+
+### Schema reconciliation (`20261108_reconcile_schema_with_code.js`)
+
+The original migrations and the route code disagreed on some column names, so a database built only from the older migrations lacked columns the code uses (API keys, Chat, Projects and Analytics failed on it). The reconciliation migration fixes this, and it is idempotent: every step first checks the current state.
+
+| Table | Change |
+|-------|--------|
+| `api_keys` | add `key_hash` (text, nullable) and `revoked` (boolean, NOT NULL, default `false`); make `secret_key` and `key_hint` nullable |
+| `projects` | rename `user_id` to `owner_id` (only if `owner_id` doesn't exist yet), plus the index |
+| `analytics_events` | rename `payload` to `event_metadata` (same guard) |
+
+It never drops a column or touches row data, it logs the row count of each affected table before and after, and it is safe on databases that already hold rows. `down()` reverses the two renames, but it keeps `api_keys.key_hash` / `revoked` when any row holds a key, and it keeps `secret_key` / `key_hint` nullable when any row has NULL in them, because restoring them would destroy data or fail. **Existing installs:** run `npm run migrate:status`, then `npm run migrate:latest`; back up the database first.
+
+`announcements` is deliberately **not** recreated: see the note under the route list above.
 
 ---
 
@@ -508,9 +514,9 @@ router.get('/protected-endpoint', protect, ensureUser, catchAsync(async (req, re
 
 - **Everything binds to localhost.** `docker-compose.yml` publishes PostgreSQL (5432), Redis (6379), Keycloak (8080) and the qiskit-runner (5001) on `127.0.0.1` only, and the API listens on `HOST` (default `127.0.0.1`).
 - **The qiskit-runner executes arbitrary Python** and has no authentication. It is sandboxed (subprocess, read-only container filesystem, 1 CPU / 1 GB limits, `no-new-privileges`), but it must never be exposed to a network.
-- Secrets live in `.env` (git-ignored; `.env.example` has placeholders only): `ENCRYPTION_KEY`, `SESSION_SECRET`, `KEYCLOAK_CLIENT_SECRET`, and the Postgres / Keycloak admin passwords read by `docker-compose.yml`. Set `SESSION_SECRET`: the code falls back to a fixed built-in string when it is unset.
+- Secrets live in `.env` (git-ignored; `.env.example` has placeholders only): `ENCRYPTION_KEY`, `SESSION_SECRET`, `KEYCLOAK_CLIENT_SECRET`, and the Postgres / Keycloak admin passwords read by `docker-compose.yml`. `SESSION_SECRET` is required: the API refuses to start without it (there is no built-in fallback).
 - The session cookie is `httpOnly` with `secure: false`, which is right for plain-HTTP localhost; set it to `true` behind HTTPS if the API is ever deployed beyond a single machine.
-- CORS reflects any origin with credentials allowed (`origin: true`). This relies on the API being reachable only from localhost; tighten it before exposing the API.
+- **CORS is off by default**, so browsers get no cross-origin access. The VS Code extension calls the API from Node (no `Origin` header) and login is a browser navigation, so neither needs it. To allow a browser app, set `CORS_ORIGINS` to a comma-separated allowlist (e.g. `http://localhost:5173`); only those origins are echoed back, with credentials allowed.
 
 ---
 
@@ -583,18 +589,18 @@ Knex.js manages the connection pool. `src/config/db.js` builds the instance from
 // Bad: N+1 query
 const users = await db('users');
 for (const user of users) {
-  const projects = await db('projects').where('user_id', user.id);
+  const projects = await db('projects').where('owner_id', String(user.id));
 }
 
-// Good: Join query
+// Good: Join query (projects.owner_id is varchar and holds the stringified users.id)
 const users = await db('users')
-  .leftJoin('projects', 'users.id', 'projects.user_id')
+  .leftJoin('projects', db.raw('users.id::text'), 'projects.owner_id')
   .select('users.*', 'projects.name as project_name');
 
 // Or: Multiple queries with Promise.all()
 const [users, projects] = await Promise.all([
   db('users'),
-  db('projects').where('user_id', userId)
+  db('projects').where('owner_id', String(userId))
 ]);
 ```
 
