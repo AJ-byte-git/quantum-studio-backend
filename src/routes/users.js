@@ -41,7 +41,8 @@ router.post('/', protect, async (req, res) => {
       .insert({
         keycloak_id,
         email,
-        display_name,
+        // users.display_name is NOT NULL
+        display_name: display_name || email || 'User',
         is_deleted: false
       })
       .onConflict('keycloak_id')
@@ -65,10 +66,17 @@ router.delete('/:id', protect, async (req, res) => {
     const currentUser = getUser(req);
     const targetUserId = req.params.id;
 
-    // We check if the ID passed is either the internal ID or the Keycloak ID
+    // The param is either the internal integer ID or the Keycloak ID (a UUID string).
+    // Only compare it to users.id when it is a plain, in-range integer; otherwise Postgres
+    // rejects the query ("invalid input syntax for type integer") and the request 500s.
+    const isInternalId = /^\d{1,9}$/.test(targetUserId);
     const user = await db('users')
       .where(function() {
-        this.where('id', targetUserId).orWhere('keycloak_id', targetUserId);
+        if (isInternalId) {
+          this.where('id', Number(targetUserId)).orWhere('keycloak_id', targetUserId);
+        } else {
+          this.where('keycloak_id', targetUserId);
+        }
       })
       .andWhere({ is_deleted: false })
       .first();

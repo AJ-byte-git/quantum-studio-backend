@@ -10,7 +10,8 @@ const router = express.Router();
  * POST /api/analytics
  * Log a client-side analytics event.
  * Accepts optional auth — anonymous events stored with null user_id.
- * DB cols: user_id (uuid nullable, FK -> users.id), event_type, event_metadata (jsonb)
+ * DB cols: user_id (varchar, nullable; holds the stringified users.id, no FK), event_type,
+ * event_metadata (jsonb)
  */
 router.post('/', keycloak.checkSso(), catchAsync(async (req, res) => {
   const { event_type, event_metadata } = req.body;

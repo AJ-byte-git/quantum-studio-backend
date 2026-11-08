@@ -1,5 +1,5 @@
 import express from 'express';
-import { protect } from '../middleware/auth.js';
+import { protect, getUser } from '../middleware/auth.js';
 import { ensureUser } from '../middleware/ensureUser.js';
 import { catchAsync, AppError } from '../middleware/errorHandler.js';
 import { Encryption } from '../config/encryption.js';
@@ -89,9 +89,10 @@ router.post('/chat', protect, ensureUser, catchAsync(async (req, res) => {
   // Keys to try: primary first, then the rest for auto-switching
   const keyQueue = [primaryKey, ...allKeys.filter(k => k.id !== primaryKey.id)];
 
-  // 3. Pull struggle metrics for this user
+  // 3. Pull struggle metrics for this user.
+  // user_struggle_log is keyed by the Keycloak sub (see practice.js), not by users.id.
   const struggleRows = await db('user_struggle_log')
-    .where({ user_id: req.localUser.id })
+    .where({ user_id: getUser(req).sub })
     .select('concept_id', 'attempts', 'failures')
     .orderBy('failures', 'desc');
 

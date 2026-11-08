@@ -22,7 +22,8 @@ export async function connectRedis() {
 const store = new RedisStore({ client: redisClient });
 
 export const sessionMiddleware = session({
-  secret: process.env.SESSION_SECRET || 'quantum-studio-secret',
+  // Required: src/index.js refuses to start without SESSION_SECRET.
+  secret: process.env.SESSION_SECRET,
   resave: false,
   saveUninitialized: false,
   store,

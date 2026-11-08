@@ -22,7 +22,17 @@ const PORT = process.env.PORT || 3000;
 const HOST = process.env.HOST || '127.0.0.1';
 
 // ── Core middleware ──
-app.use(cors({ origin: true, credentials: true }));
+// CORS is OFF by default: the VS Code extension calls the API from Node (no Origin header)
+// and login is a browser navigation, so neither needs CORS. Set CORS_ORIGINS to a
+// comma-separated allowlist (e.g. "http://localhost:5173,https://app.example.com")
+// only if a browser app must call the API directly.
+const corsOrigins = (process.env.CORS_ORIGINS || '')
+  .split(',')
+  .map((o) => o.trim())
+  .filter(Boolean);
+if (corsOrigins.length > 0) {
+  app.use(cors({ origin: corsOrigins, credentials: true }));
+}
 // Circuit routes accept up to 100,000 characters of code (spec §12.8), which can
 // exceed the default 100kb once JSON-escaped. Must come before the global parser.
 app.use('/api/circuit', express.json({ limit: '1mb' }));
@@ -31,7 +41,7 @@ app.use(express.json());
 // ── Boot sequence ──
 async function start() {
   // 0. Validate Environment
-  const requiredEnv = ['KEYCLOAK_URL', 'KEYCLOAK_REALM', 'KEYCLOAK_CLIENT_ID', 'ENCRYPTION_KEY', 'REDIS_URL'];
+  const requiredEnv = ['KEYCLOAK_URL', 'KEYCLOAK_REALM', 'KEYCLOAK_CLIENT_ID', 'ENCRYPTION_KEY', 'SESSION_SECRET', 'REDIS_URL'];
   const missing = requiredEnv.filter(k => !process.env[k]);
   if (!process.env.DATABASE_URL && !process.env.DB_HOST) {
     missing.push('DATABASE_URL or DB_HOST');
