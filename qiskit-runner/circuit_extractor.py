@@ -42,18 +42,28 @@ Output Schema
                 "unusedQubits":    [int],
                 "hasMeasurements": bool,
                 "ops":             { name: count },
-                "lines":           [ { "line": int, "callLines": [int] } | null ],
+                "lines":           [ { "line": int, "callLines": [int],
+                                       "bodyLines": [[<entry>|null]] } | null ],
                                                  # parallel to qc.data; callLines = every
-                                                 # <user_code> frame, innermost first
+                                                 # <user_code> frame, innermost first;
+                                                 # bodyLines (control-flow ops only): one
+                                                 # list per op.blocks, parallel to that
+                                                 # block's data, entries shaped like these
                 "drawingMap":      [ { "index": int,
                                        "spans": [ { "row", "colStart", "colEnd" } ] } ] | null
                                                  # 0-based rows/columns of textDraw,
                                                  # end-exclusive, in code points
+                "creationLine":    int | null,   # line of `qc = QuantumCircuit(...)` (V2-F3)
+                "diagnostics":     [ { "rule", "severity": "error"|"warning"|"info",
+                                       "message", "line": int | null, "qubits": [int] } ]
+                                                 # diagnostics.py (V2-F3)
             },
             ...
         ],
         "error": str | null,
-        "code":  str            # only on failure: EXECUTION_ERROR | NO_CIRCUITS | INTERNAL_ERROR
+        "code":  str,           # only on failure: EXECUTION_ERROR | NO_CIRCUITS | INTERNAL_ERROR
+        "line":  int,           # only on a runtime EXECUTION_ERROR (not a syntax error)
+        "rule":  str            # only for a compose/append width mistake: "compose-width"
     }
 """
 
@@ -63,14 +73,21 @@ import sys
 
 from qiskit.qasm2 import dumps as qasm2_dumps
 
+from diagnostics import run_diagnostics
 from drawing_map import draw_with_map
 from sandbox import (
-    SandboxError, circuit_stats, find_circuits, instruction_lines, protect_stdout, run_user_code,
+    SandboxError, circuit_stats, creation_line, find_circuits, instruction_lines, protect_stdout,
+    run_user_code,
 )
 
 
-def _failure(code: str, message: str) -> dict:
-    return {"success": False, "circuits": [], "error": message, "code": code}
+def _failure(code: str, message: str, line: int | None = None, rule: str | None = None) -> dict:
+    out = {"success": False, "circuits": [], "error": message, "code": code}
+    if line is not None:      # a runtime error in the user's code (V2-F3); never for syntax errors
+        out["line"] = line
+    if rule is not None:      # which diagnostics rule the error is (V2-F3), e.g. "compose-width"
+        out["rule"] = rule
+    return out
 
 
 def extract_circuits(code: str) -> dict:
@@ -78,7 +95,7 @@ def extract_circuits(code: str) -> dict:
     try:
         namespace = run_user_code(code, track_lines=True)
     except SandboxError as exc:
-        return _failure(exc.code, exc.message)
+        return _failure(exc.code, exc.message, exc.line, exc.rule)
 
     circuits = []
     for var_name, qc in find_circuits(namespace):
@@ -100,6 +117,14 @@ def extract_circuits(code: str) -> dict:
         except Exception:  # never fail an extraction over the line data
             lines = None
         stats = circuit_stats(qc)
+        try:
+            created = creation_line(qc)
+        except Exception:
+            created = None
+        try:
+            diagnostics = run_diagnostics(qc, stats, lines, created)
+        except Exception:  # a bug in a rule must not fail the extraction
+            diagnostics = []
         circuits.append({
             "name":            var_name,
             "qasm":            qasm_str,
@@ -116,6 +141,8 @@ def extract_circuits(code: str) -> dict:
             "ops":             stats["ops"],
             "lines":           lines,
             "drawingMap":      drawing_map,
+            "creationLine":    created,
+            "diagnostics":     diagnostics,
         })
 
     if not circuits:

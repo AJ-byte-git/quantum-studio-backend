@@ -39,12 +39,18 @@ log = logging.getLogger("gunicorn.error")
 
 # Imported once by the forkserver and inherited by every job process. Keep
 # this the only list: F5 adds "qiskit_ibm_runtime.fake_provider" here.
+# "sandbox" and "diagnostics" (V2-F3) are the runner's own modules that every
+# /extract job needs: importing them once here keeps the diagnostics' import
+# cost (~0.5 ms) out of each request. Importing them patches nothing; the line
+# tracking is only installed inside a job (sandbox.install_line_tracking).
 PRELOAD_MODULES = (
     "qiskit",
     "qiskit_aer",
     "qiskit.quantum_info",
     "qiskit.transpiler",
     "numpy",
+    "sandbox",
+    "diagnostics",
 )
 
 STDERR_TAIL_CHARS = 500     # stderr kept for error messages, as in V1

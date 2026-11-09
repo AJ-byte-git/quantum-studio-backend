@@ -19,12 +19,14 @@ Responsibilities
 - ``find_circuits()`` / ``get_circuit()``  locate ``QuantumCircuit`` variables.
 - ``circuit_stats()``   the metric definitions from spec §3 / §12.3.
 - ``install_line_tracking()`` / ``instruction_lines()``  the source line that
-  produced each instruction (V2 spec §3, "GB"); see the section below.
+  produced each instruction (V2 spec §3, "GB"), including the instructions
+  inside control-flow blocks (``bodyLines``, V2-F3); see the section below.
 """
 
 import functools
 import io
 import os
+import re
 import sys
 import traceback
 import weakref
@@ -32,6 +34,7 @@ from contextlib import redirect_stderr, redirect_stdout
 
 from qiskit import QuantumCircuit
 from qiskit.circuit import ControlFlowOp
+from qiskit.circuit.exceptions import CircuitError
 from qiskit.circuit.quantumcircuit import _OuterCircuitScopeInterface
 
 USER_FILENAME = "<user_code>"
@@ -43,10 +46,12 @@ NON_GATE_OPS = {"measure", "barrier", "reset", "delay"}
 class SandboxError(Exception):
     """A failure with an error code from spec §12.2."""
 
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, line: int | None = None, rule: str | None = None):
         super().__init__(message)
         self.code = code
         self.message = message
+        self.line = line   # 1-based line of a runtime error in the user's code (V2-F3)
+        self.rule = rule   # diagnostics rule id of the error, e.g. "compose-width" (V2-F3)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -103,6 +108,46 @@ def _user_lineno(exc: BaseException):
     return lineno
 
 
+COMPOSE_WIDTH_RULE = "compose-width"   # id of the compose/append width error (stable contract value)
+_APPEND_WIDTH_RE = re.compile(r"qubit\((\d+)\)/clbit\((\d+)\) arguments does not match .*?\((\d+)\)")
+
+
+def _friendly_circuit_error(exc: BaseException):
+    """
+    A plain-English message for the Qiskit width errors that ``compose`` /
+    ``append`` raise, or ``None`` for any other exception (V2-F3, rule
+    ``compose-width``). The widths come from the arguments of the Qiskit frame
+    that raised, so the message does not depend on Qiskit's own wording.
+    """
+    if not isinstance(exc, CircuitError):
+        return None
+    text = str(exc)
+    match = _APPEND_WIDTH_RE.search(text)
+    if match:
+        given, expected = int(match.group(1)), int(match.group(3))
+        return f"Can't append a {expected}-qubit instruction to {given} {_plural(given, 'qubit')}"
+    for frame, _line in traceback.walk_tb(exc.__traceback__):
+        if frame.f_code.co_name != "compose":
+            continue
+        loc = frame.f_locals
+        this, other, qubits = loc.get("self"), loc.get("other"), loc.get("qubits")
+        if not (isinstance(this, QuantumCircuit) and isinstance(other, QuantumCircuit)):
+            continue
+        if qubits is not None and hasattr(qubits, "__len__") and len(qubits) != other.num_qubits:
+            n = len(qubits)
+            return f"Can't compose a {other.num_qubits}-qubit circuit onto {n} {_plural(n, 'qubit')}"
+        if other.num_qubits > this.num_qubits:
+            return f"Can't compose a {other.num_qubits}-qubit circuit onto {this.num_qubits} {_plural(this.num_qubits, 'qubit')}"
+        if other.num_clbits > this.num_clbits:
+            return (f"Can't compose a circuit with {other.num_clbits} classical {_plural(other.num_clbits, 'bit')}"
+                    f" onto one with {this.num_clbits}")
+    return None
+
+
+def _plural(n: int, word: str) -> str:
+    return word if n == 1 else word + "s"
+
+
 def run_user_code(code: str, track_lines: bool = False) -> dict:
     """
     Execute *code* in a fresh namespace and return that namespace.
@@ -136,7 +181,13 @@ def run_user_code(code: str, track_lines: bool = False) -> dict:
     except BaseException as exc:  # noqa: BLE001 — KeyboardInterrupt etc. are user errors too
         lineno = _user_lineno(exc)
         where = f" (line {lineno})" if lineno is not None else ""
-        raise SandboxError("EXECUTION_ERROR", f"{type(exc).__name__}: {exc}{where}") from None
+        try:
+            friendly = _friendly_circuit_error(exc)
+        except Exception:  # noqa: BLE001 — never let message polishing hide the real error
+            friendly = None
+        if friendly:
+            raise SandboxError("EXECUTION_ERROR", f"{friendly}{where}", lineno, COMPOSE_WIDTH_RULE) from None
+        raise SandboxError("EXECUTION_ERROR", f"{type(exc).__name__}: {exc}{where}", lineno) from None
     finally:
         sink.close()
     return namespace
@@ -157,7 +208,13 @@ def run_user_code(code: str, track_lines: bool = False) -> dict:
 #   internal fast paths (inverse(), library builders) all end in it, via
 #   _OuterCircuitScopeInterface.append. Gates inside a control-flow `with`
 #   block go to the builder's own scope: the block is one instruction of the
-#   outer circuit, attributed to its `with` line.
+#   outer circuit, attributed to its `with` line. The instructions *inside* the
+#   block go to ControlFlowBuilderBlock.append (QuantumCircuit._append is not
+#   used inside a builder scope); their lines are recorded per block (side
+#   table _BLOCKS, parallel to the block's instructions; the block has __slots__
+#   and no weakref) and handed to the body circuit when the block is built, so
+#   `instruction_lines()` can give `bodyLines` (V2-F3). Nested blocks work the
+#   same way: the inner op is appended to the outer block when its `with` exits.
 # - _OuterCircuitScopeInterface.extend: compose() of a QuantumCircuit copies
 #   the instructions in bulk (CircuitData.native_extend), bypassing _append.
 # - QuantumCircuit._pop_previous_instruction_in_scope: an `else_` block takes
@@ -181,8 +238,11 @@ _TRACKS: dict = {}            # id(circuit) -> _Track
 _ORIG: dict = {}              # the patched Qiskit methods
 _ORIGINS_1: dict = {}         # line -> (line, (line,)), shared, so a loop allocates nothing
 _ORIGINS_N: dict = {}         # callLines tuple -> (line, callLines), shared
+_BLOCKS: dict = {}            # id(builder block) -> [block, origins, popped]; a block may be built twice
+_MAX_BLOCKS = 20000           # beyond this many builder blocks, new ones are not recorded (lines None)
 _TRACKING = {"installed": False, "failed": False}
 _NO_CIRCUIT = object()
+_FLOW_NAMES = frozenset({"if_else", "for_loop", "while_loop", "switch_case", "box"})
 _MAX_CALL_LINES = 16          # callLines longer than this keep the innermost and outermost 8
 _MAX_RESYNCS = 64             # per circuit; beyond this its lines are given up (all None)
 
@@ -309,7 +369,7 @@ def _sync(track: _Track, qc):
             _resync(track, actual)
 
 
-def _record(qc, before: int, names, frame):
+def _record(qc, before: int, names, frame, instruction=None):
     """*names* were just appended to *qc*, which held *before* instructions."""
     track = _TRACKS.get(id(qc))
     if track is None or track.ref() is not qc:
@@ -328,12 +388,91 @@ def _record(qc, before: int, names, frame):
             origin = _origin(frame, qc)
     else:
         origin = _origin(frame, qc)
+    if len(names) == 1 and instruction is not None:
+        origin = _with_bodies(origin, instruction)
     if len(names) == 1:
         track.names.append(names[0])
         track.origins.append(origin)
     else:
         track.names.extend(names)
         track.origins.extend([origin] * len(names))
+
+
+def _origin_entry(o):
+    """One ``lines`` entry from an origin ``(line, callLines[, bodyLines])``."""
+    entry = {"line": o[0], "callLines": list(o[1])}
+    if len(o) > 2:
+        entry["bodyLines"] = o[2]
+    return entry
+
+
+def _with_bodies(origin, instruction):
+    """
+    For a control-flow instruction: *origin* extended with the lines of its
+    body, read now. The body circuits are the ones the builder just made; read
+    back later through ``qc.data`` they can be rebuilt without their record
+    (nested blocks), so the lines are taken here and kept in the origin.
+    A placeholder (an ``if`` / ``switch`` inside a loop, finished only when the
+    loop is built) still holds unbuilt builder blocks: their lines come from
+    the records kept per block.
+    """
+    op = getattr(instruction, "operation", instruction)
+    if origin is None or op.name not in _FLOW_NAMES:
+        return origin
+    blocks = getattr(op, "blocks", None)
+    if not blocks:
+        return origin
+    bodies = []
+    for block in blocks:
+        if isinstance(block, QuantumCircuit):
+            bodies.append(instruction_lines(block))
+            continue
+        entry = _BLOCKS.get(id(block))
+        instructions = getattr(block, "_instructions", None)
+        if entry is None or entry[0] is not block or instructions is None or len(entry[1]) != len(instructions):
+            return origin
+        bodies.append([None if o is None else _origin_entry(o) for o in entry[1]])
+    return (origin[0], origin[1], bodies)
+
+
+def _block_entry(block):
+    """``[block, origins, popped]`` of a builder block; the strong reference keeps its id() valid."""
+    entry = _BLOCKS.get(id(block))
+    if entry is None or entry[0] is not block:
+        entry = [block, [], None]
+        if len(_BLOCKS) < _MAX_BLOCKS:
+            _BLOCKS[id(block)] = entry
+    return entry
+
+
+def _block_record(block, before: int, added: int, origin, instruction=None):
+    """*added* instructions were just appended to the builder *block*, which held *before*."""
+    entry = _block_entry(block)
+    origins = entry[1]
+    if len(origins) != before:       # a change the hooks did not see: give those lines up
+        del origins[before:]
+        origins.extend([None] * (before - len(origins)))
+    popped = entry[2]
+    if popped is not None:
+        entry[2] = None
+        if added == 1 and instruction is not None and instruction.name == popped[0]:
+            origin = popped[1]       # the if/else op replacing the if-op it was built from
+    if added == 1 and instruction is not None:
+        origin = _with_bodies(origin, instruction)
+    origins.extend([origin] * added)
+
+
+def _tracked_block_append(self, instruction, *, _standard_gate=False):
+    """Inside a `with` block every instruction goes to the builder block, not to the circuit."""
+    before = len(self._instructions)
+    out = _ORIG["block_append"](self, instruction, _standard_gate=_standard_gate)
+    if not _TRACKING["failed"]:
+        try:
+            _block_record(self, before, len(self._instructions) - before,
+                          _origin(sys._getframe(1)), instruction)
+        except Exception:  # noqa: BLE001
+            _tracking_failed()
+    return out
 
 
 def _tracked_append(self, instruction, qargs=(), cargs=(), *, _standard_gate=False):
@@ -346,9 +485,12 @@ def _tracked_append(self, instruction, qargs=(), cargs=(), *, _standard_gate=Fal
                     and not track.broken and track.popped is None):
                 # The common case, kept inline: the record is in step with the data.
                 track.names.append(instruction.name)
-                track.origins.append(_origin(sys._getframe(1), self))
+                origin = _origin(sys._getframe(1), self)
+                if instruction.name in _FLOW_NAMES:
+                    origin = _with_bodies(origin, instruction)
+                track.origins.append(origin)
             else:
-                _record(self, before, (instruction.name,), sys._getframe(1))
+                _record(self, before, (instruction.name,), sys._getframe(1), instruction)
         except Exception:  # noqa: BLE001 — never let tracking break the user code
             _tracking_failed()
     return out
@@ -367,15 +509,69 @@ def _tracked_extend(self, data, qubits=None, clbits=None):
 
 
 def _tracked_pop(self):
-    in_scope = bool(self._control_flow_scopes)
+    scopes = self._control_flow_scopes
+    block = scopes[-1] if scopes else None
+    before_block = len(block._instructions) if block is not None else 0
+    in_scope = block is not None
     before = len(self._data)
     out = _ORIG["pop"](self)
+    if in_scope and not _TRACKING["failed"]:
+        try:
+            entry = _block_entry(block)
+            if len(entry[1]) == before_block and entry[1]:
+                entry[2] = (out.name, entry[1].pop())
+        except Exception:  # noqa: BLE001
+            _tracking_failed()
     if not in_scope and not _TRACKING["failed"]:
         try:
             track = _get_track(self, create=False)
             if track is not None and not track.broken and before and len(track.names) == before:
                 track.names.pop()
                 track.popped = (out.name, track.origins.pop())
+        except Exception:  # noqa: BLE001
+            _tracking_failed()
+    return out
+
+
+def _tracked_block_extend(self, data, qubits=None, clbits=None):
+    """``compose()`` inside a `with` block: the copied instructions take the compose line."""
+    before = len(self._instructions)
+    out = _ORIG["block_extend"](self, data, qubits, clbits)
+    if not _TRACKING["failed"]:
+        try:
+            _block_record(self, before, len(self._instructions) - before, _origin(sys._getframe(1)))
+        except Exception:  # noqa: BLE001
+            _tracking_failed()
+    return out
+
+
+def _tracked_block_build(self, all_qubits, all_clbits):
+    """The body circuit takes over the lines recorded on its builder block."""
+    out = _ORIG["block_build"](self, all_qubits, all_clbits)
+    if not _TRACKING["failed"]:
+        try:
+            names = [inst.name for inst in out._data]
+            entry = _BLOCKS.get(id(self))
+            origins = entry[1] if entry is not None and entry[0] is self else None
+            track = _get_track(out)
+            track.names = names
+            if origins is not None and len(origins) == len(names):
+                track.origins = list(origins)
+            else:
+                track.origins = [None] * len(names)
+            track.broken = False
+        except Exception:  # noqa: BLE001
+            _tracking_failed()
+    return out
+
+
+def _tracked_block_copy(self):
+    out = _ORIG["block_copy"](self)
+    if not _TRACKING["failed"]:
+        try:
+            entry = _BLOCKS.get(id(self))
+            if entry is not None and entry[0] is self:
+                _BLOCKS[id(out)] = [out, list(entry[1]), entry[2]]
         except Exception:  # noqa: BLE001
             _tracking_failed()
     return out
@@ -394,6 +590,8 @@ def _tracked_init(self, *args, **kwargs):
             if f is not None and f.f_code.co_filename != USER_FILENAME:
                 track.library = True
                 track.created = _origin(f)
+            elif f is not None:
+                track.created = _origin(f)    # `qc = QuantumCircuit(...)` (V2-F3: creationLine)
         except Exception:  # noqa: BLE001
             _tracking_failed()
 
@@ -461,6 +659,11 @@ def install_line_tracking():
         _ORIG["init"] = QuantumCircuit.__init__
         _ORIG["compose"] = QuantumCircuit.compose
         _ORIG["pop"] = QuantumCircuit._pop_previous_instruction_in_scope
+        from qiskit.circuit.controlflow.builder import ControlFlowBuilderBlock
+        _ORIG["block_append"] = ControlFlowBuilderBlock.append
+        _ORIG["block_extend"] = ControlFlowBuilderBlock.extend
+        _ORIG["block_build"] = ControlFlowBuilderBlock.build
+        _ORIG["block_copy"] = ControlFlowBuilderBlock.copy
         copiers = [(QuantumCircuit, "copy"), (QuantumCircuit, "__deepcopy__")]
         try:
             from qiskit.circuit.library.blueprintcircuit import BlueprintCircuit
@@ -478,6 +681,10 @@ def install_line_tracking():
     QuantumCircuit.__init__ = functools.wraps(_ORIG["init"])(_tracked_init)
     QuantumCircuit.compose = functools.wraps(_ORIG["compose"])(_tracked_compose)
     QuantumCircuit._pop_previous_instruction_in_scope = functools.wraps(_ORIG["pop"])(_tracked_pop)
+    ControlFlowBuilderBlock.append = functools.wraps(_ORIG["block_append"])(_tracked_block_append)
+    ControlFlowBuilderBlock.extend = functools.wraps(_ORIG["block_extend"])(_tracked_block_extend)
+    ControlFlowBuilderBlock.build = functools.wraps(_ORIG["block_build"])(_tracked_block_build)
+    ControlFlowBuilderBlock.copy = functools.wraps(_ORIG["block_copy"])(_tracked_block_copy)
     for cls, name, orig in copy_origs:
         setattr(cls, name, _copying(orig))
 
@@ -487,15 +694,40 @@ def instruction_lines(qc) -> list:
     ``lines`` for /extract: one ``{"line", "callLines"}`` per instruction of
     ``qc.data`` (``callLines``: every ``<user_code>`` frame, innermost first, so
     ``callLines[0] == line``), or ``None`` where the origin is unknown.
+
+    A control-flow instruction (``if_else``, ``for_loop``, ``while_loop``,
+    ``switch_case``, ``box``) also gets ``bodyLines``: one list per block of the
+    operation (``op.blocks``, in order), each parallel to that block's
+    ``data`` and shaped like this function's result, so nested blocks recurse.
     """
-    n = len(qc.data)  # builds a BlueprintCircuit; its instructions take its creation line
+    data = qc.data  # builds a BlueprintCircuit; its instructions take its creation line
+    n = len(data)
     track = _get_track(qc, create=False)
     if track is None or _TRACKING["failed"]:
         return [None] * n
     _sync(track, qc)
     if track.broken or len(track.origins) != n:
         return [None] * n
-    return [None if o is None else {"line": o[0], "callLines": list(o[1])} for o in track.origins]
+    out = []
+    for o, inst in zip(track.origins, data):
+        if o is None:
+            out.append(None)
+            continue
+        entry = _origin_entry(o)          # bodyLines: taken when the instruction was appended
+        if len(o) <= 2:
+            op = inst.operation
+            if op.name in _FLOW_NAMES and isinstance(op, ControlFlowOp):
+                entry["bodyLines"] = [instruction_lines(block) for block in op.blocks]
+        out.append(entry)
+    return out
+
+
+def creation_line(qc):
+    """The user-code line that created *qc* (``qc = QuantumCircuit(...)``, ``QFT(4)``…), or ``None``."""
+    track = _get_track(qc, create=False)
+    if track is None or _TRACKING["failed"] or track.created is None:
+        return None
+    return track.created[0]
 
 
 _STOP_CODE = run_user_code.__code__   # frames outside this one are never user code

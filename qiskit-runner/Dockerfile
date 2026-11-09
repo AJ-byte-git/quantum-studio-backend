@@ -51,7 +51,7 @@ RUN groupadd --gid 1000 runner && \
 WORKDIR /app
 
 # Copy application code
-COPY sandbox.py circuit_extractor.py circuit_analyzer.py drawing_map.py job.py pool.py ./
+COPY sandbox.py circuit_extractor.py circuit_analyzer.py diagnostics.py drawing_map.py job.py pool.py ./
 COPY app.py .
 
 # Byte-compile the runner's modules now. Each job process imports the
