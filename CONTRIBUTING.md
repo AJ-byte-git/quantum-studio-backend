@@ -334,7 +334,35 @@ To get `$JWT_TOKEN`, sign in from the VS Code extension; the token is returned t
 
 ### Automated Tests
 
-There are no automated tests yet: `npm run test` is a placeholder that prints an error and exits 1.
+There are no automated tests for the Node API yet: `npm run test` is a placeholder that prints an error and exits 1.
+
+The runner's quantum diagnostics have tests (`qiskit-runner/test_diagnostics.py`: every rule, `bodyLines`, runtime-error lines). Run them in the runner image, with the source mounted:
+
+```bash
+docker run --rm -v "$PWD/qiskit-runner":/runner:ro --entrypoint python \
+  quantum-studio-backend-qiskit-runner /runner/test_diagnostics.py
+```
+
+### Adding a Diagnostics Rule
+
+The runner's quantum lint rules live in `qiskit-runner/diagnostics.py` (see "Diagnostics" in BACKEND_ARCHITECTURE.md). A rule is one function plus its test cases:
+
+1. In `diagnostics.py`, write a function that takes `ctx` and register it. A stable kebab-case id and a severity (`error`, `warning` or `info`) are part of the API, so choose them with care:
+
+   ```python
+   @rule("my-rule", "warning")
+   def my_rule(ctx):
+       # ctx.walk_flat(): every plain operation in program order
+       # ctx.flow(state, on_op, on_read=None, merge=None): state machine that follows if/else/loops
+       # each node: name, qubits, clbits (indices in the outer circuit), line, reads, scope
+       for node in ctx.walk_flat():
+           if node.name == "h" and ...:
+               ctx.report(node.line, f"{ctx.qname(node.qubits[0])} ...", node.qubits)
+   ```
+
+   Keep it linear in the number of instructions, the message plain English and at most about 80 characters, and anchor circuit-wide findings on `ctx.creation_line`. Prefer a rule that is silent when unsure: a false positive costs more trust than a missed warning.
+2. In `test_diagnostics.py`, add cases to `CASES` as `(rule id, label, source, expected)`. Include at least one program that triggers the rule and one that must not (the file fails if a registered rule lacks either), and cover control flow if the rule is order-dependent (an `if_test` feed-forward, a `for_loop`, a nested block).
+3. Run the tests as above, then document the id in BACKEND_ARCHITECTURE.md and in the description of the `quantumStudio.diagnostics.disabledRules` setting in the extension's `package.json`.
 
 ### Testing Checklist
 

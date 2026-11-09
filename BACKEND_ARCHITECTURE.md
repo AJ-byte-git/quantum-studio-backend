@@ -13,8 +13,8 @@ This document describes the architecture of the QUANTUM STUDIO Node.js/Express b
 - Error handling and resilience
 - Performance and optimization
 
-**Document Version**: 2.2 (circuit endpoints `/api/circuit/*`, qiskit-runner sandbox, self-host setup, source lines + drawing map on `/extract`)  
-**Last Updated**: 2026-11-08
+**Document Version**: 2.3 (circuit endpoints `/api/circuit/*`, qiskit-runner sandbox, self-host setup, source lines + drawing map on `/extract`, quantum diagnostics, `bodyLines`, error `line`)  
+**Last Updated**: 2026-11-09
 
 For installing and running the backend, see [README.md](README.md). Variables are listed in `.env.example`.
 
@@ -272,7 +272,7 @@ callRunner(path, payload, { timeoutMs, res })
     ├─ any other runner 5xx   → 502 INTERNAL_ERROR (runner's message passes through)
     ├─ invalid JSON body      → 502 INTERNAL_ERROR
     ├─ no answer in time      → 504 RUNNER_TIMEOUT
-    └─ runner 4xx/422         → passed through with its code
+    └─ runner 4xx/422         → passed through with its code (and `line`, for a runtime error in the user's code)
     ↓
 200: /extract → { success, circuits, error };  analysis → { success, circuit, result, meta }
 ```
@@ -284,8 +284,9 @@ callRunner(path, payload, { timeoutMs, res })
 | `app.py` | Flask app served by gunicorn (`gthread`): `/health`, `/extract`, `/simulate`, `/statevector`, `/noise`, `/optimize`. Validates requests, runs each one as a job in the warm pool with a timeout (`EXEC_TIMEOUT` 5 s for extract, `ANALYZE_TIMEOUT` 20 s for analysis), and maps the outcome to an HTTP status and error code |
 | `pool.py` | The warm pool (execution model below): forkserver with Qiskit preloaded, one fresh process per job, job slots (`MAX_CONCURRENT_JOBS`), timeout and process-group kill, self-healing, `/health` pool info |
 | `job.py` | Runs inside each job process: own session, stripped environment, not dumpable, fd-level output isolation, then the extractor or analyzer; sends one JSON result frame back through a pipe |
-| `sandbox.py` | Imported inside the job process: executes the user code in a fresh namespace, keeps user output away from the result channel at fd level, turns failures into error codes (with line numbers), finds circuits and computes stats. For `/extract` it also records the source line of every instruction (`lines`, below) |
-| `circuit_extractor.py` | `/extract`: `name, qasm, textDraw, num_qubits, num_gates, framework, depth, tCount, twoQubitGates, numClbits, unusedQubits, hasMeasurements, ops, lines, drawingMap` per circuit, in definition order |
+| `sandbox.py` | Imported inside the job process: executes the user code in a fresh namespace, keeps user output away from the result channel at fd level, turns failures into error codes (with the line of a runtime error, and a plain-English message for compose/append width mistakes), finds circuits and computes stats. For `/extract` it also records the source line of every instruction, including those inside control-flow blocks (`lines`, `bodyLines`, below) |
+| `circuit_extractor.py` | `/extract`: `name, qasm, textDraw, num_qubits, num_gates, framework, depth, tCount, twoQubitGates, numClbits, unusedQubits, hasMeasurements, ops, lines, drawingMap, creationLine, diagnostics` per circuit, in definition order |
+| `diagnostics.py` | `/extract`: the quantum lint rules (registry; `diagnostics` below) |
 | `drawing_map.py` | `/extract`: `textDraw` plus `drawingMap`, the characters of the drawing each instruction occupies (below) |
 | `circuit_analyzer.py` | Simulate (AerSimulator; `measure_all` on a copy if the circuit has no measurements), statevector (final measurements removed, ≤ 64 terms), noise (5 Aer noise models on the circuit transpiled to `rz, sx, x, cx` at level 0; Hellinger fidelity), optimize (preset pass manager, level 0 vs requested level) |
 
@@ -340,11 +341,49 @@ How it is recorded (`sandbox.install_line_tracking()`, called by `run_user_code(
 | `transpile(qc)`, `qc.decompose()`, `qc.inverse()`, Rust-built library functions (`real_amplitudes`, …) | every instruction takes the line of that call |
 | Edits through `qc.data` (`insert`, item assignment, `qc.data = …`) | re-aligned with the data; instructions that cannot be matched are `null` |
 
+**`bodyLines`** (V2-F3): a control-flow instruction (`if_else`, `for_loop`, `while_loop`, `switch_case`, `box`) keeps its own `line` (the `with qc.…` line) and also gets the lines of what is inside it. `bodyLines` has **one list per block** of the operation, in the order of `op.blocks` (`if_else`: the `if` body, then the `else` body when there is one; `switch_case`: one per case; loops: one), and each list is **parallel to that block's `data`** and shaped like `lines`, so a nested block carries its own `bodyLines`:
+
+```json
+{ "line": 5, "callLines": [5],
+  "bodyLines": [
+    [ { "line": 6, "callLines": [6] },
+      { "line": 7, "callLines": [7], "bodyLines": [[ { "line": 8, "callLines": [8] } ]] } ],
+    [ { "line": 10, "callLines": [10] } ]
+  ] }
+```
+
+(`with qc.if_test(…) as else_:` on line 5, `qc.x(1)` on 6, a nested `with qc.if_test(…)` on 7 containing `qc.z(2)` on 8, `with else_:` with `qc.y(1)` on 10). An entry is `null` where the origin is unknown. Inside a block `QuantumCircuit._append` is not used (the builder scope receives the instruction), so the tracker also wraps `ControlFlowBuilderBlock.append/extend/build/copy`: the lines of a block are kept per builder block and handed to the body circuit when it is built. The body lines of an instruction are read at the moment it is appended, because Qiskit rebuilds the body circuits of a stored operation from its Rust data when `qc.data[i].operation` is read, which loses a side table keyed by circuit identity. An `if`/`switch` inside a loop is a placeholder until the loop is built; its lines come from the records of its unbuilt blocks.
+
+**`creationLine`**: the line of the statement that created the circuit (`qc = QuantumCircuit(…)`, or `q = QFT(4)` for a library circuit; inside a helper function, the line inside the helper), or `null`. Circuit-wide diagnostics are anchored on it.
+
 **`drawingMap`**: `[{ "index": 3, "spans": [{ "row": 2, "colStart": 11, "colEnd": 16 }, …] }, …]`: instruction `index` (into `qc.data` and `lines`) occupies those characters of `textDraw`. `row` is a 0-based line of `textDraw.split("\n")`; `colStart`/`colEnd` are 0-based, end-exclusive offsets in code points (JavaScript readers index `Array.from(row)`, not UTF-16 units). `textDraw` is unchanged (still Qiskit's default text drawing, folded at 80 columns); the map follows the fold groups. Spans cover what the gate draws: boxes, control dots, connectors on the wires it crosses, measurement arrows; a control-flow block owns its boxes and the gates of its body. Vertically adjacent gates can share a border row, so spans of different instructions may overlap. Instructions that are not drawn (no qubits) have no entry. `drawingMap` is `null` when the drawing failed or any internal check failed; the runner never returns a map it could not verify.
 
 How it is built (`drawing_map.draw_with_map()`): the `TextDrawing` instance that `qc.draw(output="text")` returns gets observing wrappers on `_node_to_gate` / `add_control_flow` (which elements each node created), `draw_wires` (the wires of each fold group) and `should_compress` (which wire boundaries share a row); then it is rendered once, exactly as before. Columns are the summed layer widths, rows follow from the compression decisions, and the drawer's nodes are matched to `qc.data` per qubit in order, checked by name, qubits and clbits. Verified on 6,700 random circuits (each instruction's unique label must lie inside its own spans and no other's), 4,500 of them folded.
 
 Cost (1 CPU, old and new image side by side, p50 of 20 sequential requests after 1 warm-up, 3 runs): Bell 16.4 → 15.3 ms (the instrumentation itself costs about 0.4 ms; the build-time bytecode more than offsets it), a 200-gate circuit 34.5 → 36.6 ms (+6%: the span work, and a response about twice as large). `/simulate` is unchanged (the analysis routes do not track lines).
+
+#### Diagnostics (`/extract`: `diagnostics`)
+
+`diagnostics.py` checks every extracted circuit once, after the user's code ran, and adds `diagnostics: [{ "rule", "severity": "error"|"warning"|"info", "message", "line", "qubits" }]` (`line` is a 1-based line of the submitted code or `null`; `qubits` are indices). Nothing else about the circuit changes. The circuit, including the bodies of control-flow blocks to any depth, is turned into a tree of operations with outer-circuit qubit/clbit indices and source lines (`lines` + `bodyLines`) once; each rule reads that tree. Order-dependent rules use `ctx.flow()`, which follows `if`/`else`/`switch` branches (a fact holds after the block only if it holds on every path) and loops (a `for` loop with more than one iteration is walked twice), so a rule needs no control-flow code of its own. A rule that raises is skipped; the extraction never fails because of a rule. Cost: one linear pass, about 0.03 ms for a Bell circuit and 0.65 ms for 200 gates.
+
+| id | Severity | Reports | Line |
+|----|----------|---------|------|
+| `gate-after-measure` | warning | a gate acts on a qubit that was measured and not reset since (`barrier` and `measure` itself ignored). A gate inside an `if` that tests the bit that qubit was measured into is the feed-forward reset idiom and is not reported. One report per measurement | the gate |
+| `clbit-overwritten` | warning | a second `measure` into a clbit before anything read it (a read: an `if`/`while` condition, a `switch` target or a `store` on that bit or its register; final sampling is not a read) | the second measure |
+| `measure-untouched` | info | a qubit is measured but no gate ever acts on it (the result is always 0) | its first measure |
+| `unused-qubit` | info | `Qubit 2 unused` / `Qubits 2, 3 unused` (same text and rule as the V1 Monitor card) | `creationLine` |
+| `depth` | info | `Depth 64 — may be slow to simulate` when depth > 50 | `creationLine` |
+| `double-measure` | info | LintQ *DoubleMeas*: a qubit measured twice in a row, with nothing in between, into different bits (the same bit is `clbit-overwritten`) | the second measure |
+| `measure-all-extra-register` | info | LintQ *MeasAllAbuse*: `measure_all()` added the `meas` register next to existing classical bits | the first measure into `meas` |
+| `condition-without-measure` | warning | LintQ *CondWoMeas*: a condition reads a clbit no measurement wrote before (a `while` loop whose body measures that bit is the repeat-until-success pattern and is not reported) | the block |
+
+Messages name qubits `q0` and bits `c0`, or `reg[i]` for a register with another name. A rule with no line (`null`) appears in the Monitor card only. The LintQ analyses `ConstClasBit` and `OversizedCircuit` are `measure-untouched` and `unused-qubit`, and `OpAfterMeas` is `gate-after-measure`; `InsuffClasReg` (35% precision in the paper), `GhostCompose` and `OpAfterOpt` (they need the call, not the circuit) and `OldIdenGate` (`iden` no longer exists in Qiskit 2.x, so it is a runtime error) were not taken.
+
+**Runtime errors.** An `EXECUTION_ERROR` caused by an exception in the user's code adds `line` (the last `<user_code>` frame of the traceback) next to `error` and `code`; the message keeps its `(line N)` suffix. Syntax errors get no `line` (editors underline them already). The same holds for the analysis routes. A `compose` or `append` width mistake gets a plain-English message instead of Qiskit's: `Can't compose a 3-qubit circuit onto 2 qubits (line 4)`, `Can't compose a circuit with 3 classical bits onto one with 1`, `Can't append a 3-qubit instruction to 2 qubits`. A width mistake also carries `rule: "compose-width"` (the id of that diagnostic, so it can be muted like the others); other runtime errors have no `rule`. The Node API passes `line` and `rule` through for runner 4xx errors: `{ status, error, code, line?, rule? }`.
+
+**Adding a rule** (see CONTRIBUTING.md): one function decorated with `@rule("id", "severity")` in `diagnostics.py` that calls `ctx.report(line, message, qubits)`, plus its cases in `test_diagnostics.py`. The tests refuse a registered rule without both a triggering and a clean case.
+
+Cost of this feature (1 CPU, old and new image side by side, p50 of 20 sequential requests after 1 warm-up, 3 runs): Bell 13.7 → 13.2 ms, a 200-gate circuit 33.5 → 34.4 ms (+2.7%). The pool now also preloads `sandbox` and `diagnostics` in the forkserver (`PRELOAD_MODULES`), which removes their import time (about 0.5 ms) from every request; without it the same measurement was +5% (Bell) and +4.6% (200 gates).
 
 ### AI Chat (`/api/ai/*`)
 
@@ -587,13 +626,15 @@ All Errors
 
 ### Global Error Handler
 
-`src/middleware/errorHandler.js`. `AppError(message, status, code?, headers?)` carries an optional machine-readable `code` and optional response `headers` (used for `Retry-After` on `503 RUNNER_BUSY`).
+`src/middleware/errorHandler.js`. `AppError(message, status, code?, headers?, line?, rule?)` carries an optional machine-readable `code`, optional response `headers` (used for `Retry-After` on `503 RUNNER_BUSY`) and, for a runtime error in the user's code, the `line` and (for a compose/append width mistake) `rule` the runner reported.
 
 ```javascript
 // Response body
 { "status": "fail" | "error",   // "fail" for 4xx, "error" for 5xx
   "error": "Human-readable message",
-  "code": "CIRCUIT_NOT_FOUND" }  // only for AppErrors and body-parser errors
+  "code": "CIRCUIT_NOT_FOUND",   // only for AppErrors and body-parser errors
+  "line": 7,                     // only for EXECUTION_ERROR from a runtime exception (V2-F3)
+  "rule": "compose-width" }      // only for a compose/append width mistake (V2-F3)
 ```
 
 - Body-parser errors on any route get codes too: too large → `413 PAYLOAD_TOO_LARGE`, malformed JSON → `400 VALIDATION_ERROR`.
