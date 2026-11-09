@@ -3,15 +3,19 @@
  *
  * `code` is an optional machine-readable error code (e.g. 'CIRCUIT_NOT_FOUND',
  * spec §12.2). `headers` are optional response headers the error handler sets
- * (e.g. `{ 'Retry-After': '1' }`). Existing `new AppError(msg, status)` calls
- * are unaffected.
+ * (e.g. `{ 'Retry-After': '1' }`). `line` is the optional 1-based source line
+ * of a user-code runtime error and `rule` the diagnostics rule id the runner
+ * gave it, e.g. 'compose-width' (both V2-F3). Existing `new AppError(msg, status)`
+ * calls are unaffected.
  */
 export class AppError extends Error {
-  constructor(message, status = 500, code = undefined, headers = undefined) {
+  constructor(message, status = 500, code = undefined, headers = undefined, line = undefined, rule = undefined) {
     super(message);
     this.status = status;
     this.code = code;
     this.headers = headers;
+    this.line = line;
+    this.rule = rule;
     this.isOperational = true;
     Error.captureStackTrace(this, this.constructor);
   }
@@ -31,7 +35,7 @@ function errorCode(err) {
 
 /**
  * Global Error Handling Middleware
- * Body: { status: 'fail' | 'error', error: string, code?: string }
+ * Body: { status: 'fail' | 'error', error: string, code?: string, line?: number, rule?: string }
  */
 export const errorHandler = (err, req, res, next) => {
   const status = err.status || 500;
@@ -56,6 +60,8 @@ export const errorHandler = (err, req, res, next) => {
     error: message,
   };
   if (code) body.code = code;
+  if (err instanceof AppError && Number.isInteger(err.line) && err.line > 0) body.line = err.line;
+  if (err instanceof AppError && typeof err.rule === 'string' && /^[a-z][a-z0-9-]{0,63}$/.test(err.rule)) body.rule = err.rule;
 
   res.status(status).json(body);
 };
