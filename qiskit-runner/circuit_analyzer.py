@@ -3,7 +3,8 @@ Quantum Circuit Analyzer
 ========================
 
 Runs one analysis operation on one circuit from the user's code, for
-``/simulate``, ``/statevector``, ``/noise`` and ``/optimize`` (spec §12.4–§12.7).
+``/simulate``, ``/statevector``, ``/noise`` and ``/optimize`` (spec §12.4–§12.7),
+and ``/inspect`` (the step-through State Inspector, V2 spec §4; ``inspector.py``).
 ``app.py`` calls ``run_analysis(request)`` inside a job process forked from the
 warm pool (``pool.py`` / ``job.py``). It can also be run standalone for
 debugging, with the request on stdin and the result on stdout.
@@ -11,7 +12,7 @@ debugging, with the request on stdin and the result on stdout.
 request (a dict; one JSON object on stdin when standalone)::
 
     {
-        "op":      "simulate" | "statevector" | "noise" | "optimize",
+        "op":      "simulate" | "statevector" | "noise" | "optimize" | "inspect",
         "code":    "<python source>",
         "circuit": "<variable name>",
         "params":  { ... op-specific, already validated by app.py ... },
@@ -25,6 +26,10 @@ result (a dict; one JSON object on stdout when standalone)::
 
     { "success": true,  "result": { ... } }
     { "success": false, "code": "<ERROR_CODE>", "error": "<message>" }
+
+A failure may also carry ``line`` (a runtime error in the user's code, V2-F3),
+``rule`` (``"compose-width"``, V2-F3) and, for ``UNBOUND_PARAMETERS``,
+``parameters`` (the unbound names, V2-F1).
 """
 
 import json
@@ -40,6 +45,7 @@ from sandbox import (
     gate_count,
     get_circuit,
     has_control_flow,
+    instruction_lines,
     ops_dict,
     protect_stdout,
     run_user_code,
@@ -266,12 +272,28 @@ def op_optimize(qc, params, limits):
     }
 
 
+def op_inspect(qc, params, limits):
+    """Every step of the circuit's unitary prefix (V2 spec §4; see ``inspector.py``)."""
+    from inspector import inspect_circuit
+
+    # The user code ran with line tracking on (analyze()): each step gets its line.
+    try:
+        lines = instruction_lines(qc)
+    except Exception:  # never fail an inspection over the line data
+        lines = None
+    return inspect_circuit(qc, params, lines)
+
+
 OPS = {
     "simulate": op_simulate,
     "statevector": op_statevector,
     "noise": op_noise,
     "optimize": op_optimize,
+    "inspect": op_inspect,
 }
+
+# Ops that need each instruction's source line (sandbox line tracking, V2 spec §3).
+TRACK_LINES_OPS = frozenset({"inspect"})
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -286,7 +308,7 @@ def analyze(request: dict) -> dict:
     limits = {"maxSimQubits": 20, "maxSvQubits": 16, **(request.get("limits") or {})}
     params = request.get("params") or {}
 
-    namespace = run_user_code(request["code"])
+    namespace = run_user_code(request["code"], track_lines=request.get("op") in TRACK_LINES_OPS)
     qc = get_circuit(namespace, request["circuit"])
 
     try:
@@ -312,6 +334,8 @@ def run_analysis(request: dict) -> dict:
             out["line"] = exc.line
         if exc.rule is not None:
             out["rule"] = exc.rule
+        if exc.parameters is not None:   # UNBOUND_PARAMETERS (V2-F1)
+            out["parameters"] = exc.parameters
         return out
     except Exception as exc:
         return _internal_error(exc)
