@@ -13,7 +13,8 @@ const QISKIT_RUNNER_URL = process.env.QISKIT_RUNNER_URL || 'http://localhost:500
  *   504 RUNNER_TIMEOUT      runner did not answer within timeoutMs
  *   499 CLIENT_CLOSED       client disconnected; the error handler sends nothing
  *   502 RUNNER_UNAVAILABLE  runner unreachable (ECONNREFUSED, DNS, …)
- *   4xx (runner's status)   runner rejected the request; its `error` and `code` pass through
+ *   4xx (runner's status)   runner rejected the request; its `error`, `code` and (for runtime
+ *                           errors in the user's code) `line`, and `rule` for a compose/append width mistake, pass through
  *   503 RUNNER_BUSY         every runner job slot stayed busy (transient); the runner's
  *                           Retry-After header passes through
  *   502 INTERNAL_ERROR      runner answered any other 5xx (its message passes through, and
@@ -71,7 +72,8 @@ export async function callRunner(path, payload, { timeoutMs, res }) {
     if (!resp.ok) {
       const message = data?.error || `qiskit-runner returned HTTP ${resp.status}`;
       if (resp.status >= 400 && resp.status < 500) {
-        throw new AppError(message, resp.status, data?.code);
+        // `line` (V2-F3) is the source line of a runtime error in the user's code.
+        throw new AppError(message, resp.status, data?.code, undefined, data?.line, data?.rule);
       }
       if (resp.status === 503 && data?.code === 'RUNNER_BUSY') {
         const retryAfter = resp.headers.get('retry-after') || '1';

@@ -307,7 +307,12 @@ def run_analysis(request: dict) -> dict:
     try:
         return {"success": True, "result": analyze(request)}
     except SandboxError as exc:
-        return {"success": False, "code": exc.code, "error": exc.message}
+        out = {"success": False, "code": exc.code, "error": exc.message}
+        if exc.line is not None:   # runtime error in the user's code (V2-F3)
+            out["line"] = exc.line
+        if exc.rule is not None:
+            out["rule"] = exc.rule
+        return out
     except Exception as exc:
         return _internal_error(exc)
 
