@@ -248,7 +248,8 @@ POST   /api/circuit/simulate      (protected, 30 req/min*)   { code, circuit, sh
 POST   /api/circuit/statevector   (protected, 30 req/min*)   { code, circuit }
 POST   /api/circuit/noise         (protected, 30 req/min*)   { code, circuit, model, p, shots = 1000, seed? }
 POST   /api/circuit/optimize      (protected, 30 req/min*)   { code, circuit, level = 2 }
-* the four analysis routes share one bucket
+POST   /api/circuit/inspect       (protected, 30 req/min*)   { code, circuit, parameterValues? }   (V2-F1, State Inspector)
+* the five analysis routes share one bucket
 ```
 
 **Flow** (every route: `protect` → limiter → handler):
@@ -261,7 +262,8 @@ keycloak-connect protect()          no/expired token → 403 "Access denied" (pl
 express-rate-limit (key: Keycloak sub, fallback IP)   → 429 RATE_LIMITED + Retry-After
     ↓
 Validation: code 1–100,000 code points, circuit ^[A-Za-z_][A-Za-z0-9_]*$,
-            shots 1–100,000, p 0–0.5, level 0–3, model ∈ 5 models, seed safe integer
+            shots 1–100,000, p 0–0.5, level 0–3, model ∈ 5 models, seed safe integer,
+            parameterValues: object of ≤ 1,000 { name (1–200 code points): finite number }
             → 400 VALIDATION_ERROR / 413 PAYLOAD_TOO_LARGE
     ↓
 callRunner(path, payload, { timeoutMs, res })
@@ -272,7 +274,8 @@ callRunner(path, payload, { timeoutMs, res })
     ├─ any other runner 5xx   → 502 INTERNAL_ERROR (runner's message passes through)
     ├─ invalid JSON body      → 502 INTERNAL_ERROR
     ├─ no answer in time      → 504 RUNNER_TIMEOUT
-    └─ runner 4xx/422         → passed through with its code (and `line`, for a runtime error in the user's code)
+    └─ runner 4xx/422         → passed through with its code (and `line`, for a runtime error in the user's code;
+                                 `parameters`, the unbound names, for UNBOUND_PARAMETERS)
     ↓
 200: /extract → { success, circuits, error };  analysis → { success, circuit, result, meta }
 ```
@@ -281,14 +284,15 @@ callRunner(path, payload, { timeoutMs, res })
 
 | Module | Role |
 |--------|------|
-| `app.py` | Flask app served by gunicorn (`gthread`): `/health`, `/extract`, `/simulate`, `/statevector`, `/noise`, `/optimize`. Validates requests, runs each one as a job in the warm pool with a timeout (`EXEC_TIMEOUT` 5 s for extract, `ANALYZE_TIMEOUT` 20 s for analysis), and maps the outcome to an HTTP status and error code |
+| `app.py` | Flask app served by gunicorn (`gthread`): `/health`, `/extract`, `/simulate`, `/statevector`, `/noise`, `/optimize`, `/inspect`. Validates requests, runs each one as a job in the warm pool with a timeout (`EXEC_TIMEOUT` 5 s for extract, `ANALYZE_TIMEOUT` 20 s for analysis), and maps the outcome to an HTTP status and error code |
 | `pool.py` | The warm pool (execution model below): forkserver with Qiskit preloaded, one fresh process per job, job slots (`MAX_CONCURRENT_JOBS`), timeout and process-group kill, self-healing, `/health` pool info |
 | `job.py` | Runs inside each job process: own session, stripped environment, not dumpable, fd-level output isolation, then the extractor or analyzer; sends one JSON result frame back through a pipe |
 | `sandbox.py` | Imported inside the job process: executes the user code in a fresh namespace, keeps user output away from the result channel at fd level, turns failures into error codes (with the line of a runtime error, and a plain-English message for compose/append width mistakes), finds circuits and computes stats. For `/extract` it also records the source line of every instruction, including those inside control-flow blocks (`lines`, `bodyLines`, below) |
 | `circuit_extractor.py` | `/extract`: `name, qasm, textDraw, num_qubits, num_gates, framework, depth, tCount, twoQubitGates, numClbits, unusedQubits, hasMeasurements, ops, lines, drawingMap, creationLine, diagnostics` per circuit, in definition order |
 | `diagnostics.py` | `/extract`: the quantum lint rules (registry; `diagnostics` below) |
 | `drawing_map.py` | `/extract`: `textDraw` plus `drawingMap`, the characters of the drawing each instruction occupies (below) |
-| `circuit_analyzer.py` | Simulate (AerSimulator; `measure_all` on a copy if the circuit has no measurements), statevector (final measurements removed, ≤ 64 terms), noise (5 Aer noise models on the circuit transpiled to `rz, sx, x, cx` at level 0; Hellinger fidelity), optimize (preset pass manager, level 0 vs requested level) |
+| `circuit_analyzer.py` | Simulate (AerSimulator; `measure_all` on a copy if the circuit has no measurements), statevector (final measurements removed, ≤ 64 terms), noise (5 Aer noise models on the circuit transpiled to `rz, sx, x, cx` at level 0; Hellinger fidelity), optimize (preset pass manager, level 0 vs requested level), inspect (`inspector.py`; the user code runs with line tracking on, for each step's `line`) |
+| `inspector.py` | `/inspect`: the step-through State Inspector (below): the state after every instruction of one circuit, with top amplitudes and per-qubit Bloch vectors |
 
 Limits (set in `docker-compose.yml`): `MAX_SIM_QUBITS` 20, `MAX_SV_QUBITS` 16, `MAX_CONCURRENT_JOBS` 4, `cpus` 1.0, memory 1 GB, `pids` 256 (processes + threads). Raising a qubit cap roughly doubles the memory needed per extra qubit. The runner is published on `127.0.0.1:5001` only. Image `python:3.12.16-slim` with pinned `qiskit==2.6.2`, `qiskit-aer==0.18.2`, `flask==3.1.3`, `gunicorn==26.2.0`.
 
@@ -384,6 +388,44 @@ Messages name qubits `q0` and bits `c0`, or `reg[i]` for a register with another
 **Adding a rule** (see CONTRIBUTING.md): one function decorated with `@rule("id", "severity")` in `diagnostics.py` that calls `ctx.report(line, message, qubits)`, plus its cases in `test_diagnostics.py`. The tests refuse a registered rule without both a triggering and a clean case.
 
 Cost of this feature (1 CPU, old and new image side by side, p50 of 20 sequential requests after 1 warm-up, 3 runs): Bell 13.7 → 13.2 ms, a 200-gate circuit 33.5 → 34.4 ms (+2.7%). The pool now also preloads `sandbox` and `diagnostics` in the forkserver (`PRELOAD_MODULES`), which removes their import time (about 0.5 ms) from every request; without it the same measurement was +5% (Bell) and +4.6% (200 gates).
+
+#### State Inspector (`/inspect`, V2-F1)
+
+`POST /inspect { code, circuit, parameterValues? }` runs as an analysis job (warm pool, `ANALYZE_TIMEOUT`) and returns, in the usual analysis envelope, **every step** of one circuit at once, so the extension can scrub without another request:
+
+```json
+{ "numQubits": 2, "qubitLabels": ["q_0", "q_1"], "numInstructions": 4,
+  "steps": [
+    { "index": null, "op": null, "totalNonZero": 1,
+      "amplitudes": [{ "basis": "00", "re": 1.0, "im": 0.0, "probability": 1.0 }],
+      "bloch": [{ "x": 0.0, "y": 0.0, "z": 1.0, "purity": 1.0 }, { "x": 0.0, "y": 0.0, "z": 1.0, "purity": 1.0 }] },
+    { "index": 0, "op": { "name": "h", "qubits": [0], "line": 3 }, "totalNonZero": 2, "amplitudes": [ … ], "bloch": [ … ] },
+    { "index": 1, "op": { "name": "cx", "qubits": [0, 1], "line": 4 }, … },
+    { "index": 2, "op": { "name": "barrier", "qubits": [0, 1], "line": 5 }, … } ],
+  "truncated": false,
+  "stoppedAt": { "index": 3, "name": "measure", "line": 5, "reason": "measure" } }
+```
+
+- **Steps.** Step 0 is |0…0⟩ (`index`/`op` null; it carries the circuit's global phase, so the last step equals `Statevector(qc)`). Step *k* is the state **after** `qc.data[k-1]`; `index` is that instruction's position in `qc.data`, the same index as `/extract`'s `lines` and `drawingMap`, and `op.line` comes from `lines`. One step per top-level instruction: a library or composite gate (`QFT(4)` composed in, an appended sub-circuit) is one step; `barrier` and `delay` are steps with no state change. `qubitLabels` are the names the text drawing uses; `numInstructions` is `len(qc.data)`; `totalNonZero` counts every basis state above the threshold, listed or not (additions to the V2 spec §4.3 draft).
+- **Stop rule.** The run stops *before* the first `measure`, `reset`, control-flow block (`if_test`, `for_loop`, `while_loop`, `switch`, `box`) or other non-unitary instruction (`initialize`, a sub-circuit that measures, an opaque instruction): `stoppedAt { index, name, line, reason }`, reason `measure` | `reset` | `control-flow` | `non-unitary` | `unsupported` (a gate with neither a matrix nor a definition). The steps before it are complete, so a trailing `measure_all()` still shows every gate (and its barrier).
+- **Limits.** ≤ **12 qubits** (else `422 LIMIT_EXCEEDED`), ≤ **200 instructions** evaluated (`truncated: true` beyond; the instruction right after the cap is still checked, so a measurement there gives `stoppedAt` instead). Amplitudes: the top **16** by probability, only those with probability > **1e-6**, ties in basis order, values rounded to 6 decimals. `basis` is little-endian, as everywhere in Qiskit: **qubit 0 is the rightmost character**.
+- **Parameters.** A circuit with unbound parameters returns **`422 UNBOUND_PARAMETERS`** with the names: `{ success: false, code: "UNBOUND_PARAMETERS", error: "This circuit has unbound parameters: θ, φ", parameters: ["θ", "φ"] }` (sorted as `qc.parameters` sorts them; the message lists 10 and "and N more"). With `parameterValues` for every parameter the circuit is bound (`assign_parameters`) and inspected; names the circuit does not use are ignored, and missing ones are reported as above. F4 extends `parameterValues` and `UNBOUND_PARAMETERS` to the other analysis routes.
+
+**Bloch vectors** come from each qubit's 2×2 reduced density matrix, computed straight from the statevector: the full `DensityMatrix` is never built (at 12 qubits it would be 4096² complex entries, 268 MB per step). For qubit *q* the amplitudes are viewed (no copy) as an array of shape `(2^(n-1-q), 2, 2^q)`, whose middle axis is qubit *q*; with `a0 = ψ[:, 0, :]`, `a1 = ψ[:, 1, :]`:
+
+```
+ρ00 = Σ|a0|²     ρ11 = Σ|a1|²     ρ01 = Σ a0·conj(a1)
+x = 2·Re ρ01     y = −2·Im ρ01     z = ρ00 − ρ11
+purity = Tr ρ² = ρ00² + ρ11² + 2·|ρ01|²  (= (1 + |r|²)/2)
+```
+
+These are ⟨X⟩, ⟨Y⟩, ⟨Z⟩ = Tr(ρσ), the convention of Qiskit's `plot_bloch_multivector`: |+⟩ → x = +1, S·H|0⟩ = |+i⟩ → **y = +1**, |0⟩ → z = +1. An entangled qubit's vector is shorter than 1 (Bell: both at the origin, purity 0.5).
+
+**Evolution.** One flat statevector is evolved instruction by instruction with the same tensor contraction as `Statevector.evolve`. Qiskit's own `evolve` turns a gate into a dense matrix whenever it has one, and `QFTGate(12).to_matrix()` alone is a 4096 × 4096 matrix (268 MB, 0.7 s). So a dense matrix is used only for gates on ≤ 6 qubits (or an explicit `unitary` gate, whose matrix the user built); larger gates are applied through their definition, recursively.
+
+**Tests**: `qiskit-runner/test_inspect.py` (49 checks: the session's verification list, the stop rule, limits, parameters, and every step of 60 random 1–5-qubit circuits against `Statevector` and `partial_trace`). It runs like `test_diagnostics.py` (CONTRIBUTING.md).
+
+**Cost** (1 CPU / 1 GB container): 12 qubits × 200 steps takes about 125 ms inside the job (138 ms runner time, 153 ms over HTTP; 176 ms with twenty 12-qubit `QFTGate`s); peak memory is 4–5 MB above the job's import baseline; the response is about 400 KB. Four such requests at once kept the container under 160 MB. `/extract` does no Inspector work: old and new image side by side (1 CPU, p50 of 20 sequential requests after 1 warm-up, median of 5 interleaved rounds) Bell 14.5 → 14.7 ms, a 200-gate circuit 35.6 → 35.4 ms, i.e. unchanged.
 
 ### AI Chat (`/api/ai/*`)
 
@@ -626,7 +668,7 @@ All Errors
 
 ### Global Error Handler
 
-`src/middleware/errorHandler.js`. `AppError(message, status, code?, headers?, line?, rule?)` carries an optional machine-readable `code`, optional response `headers` (used for `Retry-After` on `503 RUNNER_BUSY`) and, for a runtime error in the user's code, the `line` and (for a compose/append width mistake) `rule` the runner reported.
+`src/middleware/errorHandler.js`. `AppError(message, status, code?, headers?, line?, rule?, parameters?)` carries an optional machine-readable `code`, optional response `headers` (used for `Retry-After` on `503 RUNNER_BUSY`), for a runtime error in the user's code the `line` and (for a compose/append width mistake) `rule` the runner reported, and for `UNBOUND_PARAMETERS` the unbound parameter names (V2-F1).
 
 ```javascript
 // Response body
@@ -634,7 +676,8 @@ All Errors
   "error": "Human-readable message",
   "code": "CIRCUIT_NOT_FOUND",   // only for AppErrors and body-parser errors
   "line": 7,                     // only for EXECUTION_ERROR from a runtime exception (V2-F3)
-  "rule": "compose-width" }      // only for a compose/append width mistake (V2-F3)
+  "rule": "compose-width",       // only for a compose/append width mistake (V2-F3)
+  "parameters": ["θ", "φ"] }     // only for 422 UNBOUND_PARAMETERS from /inspect (V2-F1; strings, ≤ 1,000)
 ```
 
 - Body-parser errors on any route get codes too: too large → `413 PAYLOAD_TOO_LARGE`, malformed JSON → `400 VALIDATION_ERROR`.
@@ -707,7 +750,7 @@ Calls to qiskit-runner go through `callRunner()` (`src/services/qiskitRunner.js`
 
 ### Rate Limiting
 
-`src/middleware/rateLimit.js`, `express-rate-limit` 7.5.0, in memory (single instance): `/extract` 300 requests/min; `/simulate`, `/statevector`, `/noise`, `/optimize` share 30 requests/min. Keyed by Keycloak `sub`, falling back to the client IP. Over the limit: `429 RATE_LIMITED` with `Retry-After`.
+`src/middleware/rateLimit.js`, `express-rate-limit` 7.5.0, in memory (single instance): `/extract` 300 requests/min; `/simulate`, `/statevector`, `/noise`, `/optimize`, `/inspect` share 30 requests/min. Keyed by Keycloak `sub`, falling back to the client IP. Over the limit: `429 RATE_LIMITED` with `Retry-After`.
 
 ---
 

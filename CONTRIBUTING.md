@@ -336,12 +336,16 @@ To get `$JWT_TOKEN`, sign in from the VS Code extension; the token is returned t
 
 There are no automated tests for the Node API yet: `npm run test` is a placeholder that prints an error and exits 1.
 
-The runner's quantum diagnostics have tests (`qiskit-runner/test_diagnostics.py`: every rule, `bodyLines`, runtime-error lines). Run them in the runner image, with the source mounted:
+The runner has two test files. `qiskit-runner/test_diagnostics.py` covers the quantum diagnostics (every rule, `bodyLines`, runtime-error lines); `qiskit-runner/test_inspect.py` covers the State Inspector (`/inspect`: steps, the stop rule, limits, parameters, and every step of random circuits against `Statevector` and `partial_trace`). Run them in the runner image, with the source mounted:
 
 ```bash
 docker run --rm -v "$PWD/qiskit-runner":/runner:ro --entrypoint python \
   quantum-studio-backend-qiskit-runner /runner/test_diagnostics.py
+docker run --rm -v "$PWD/qiskit-runner":/runner:ro --entrypoint python \
+  quantum-studio-backend-qiskit-runner /runner/test_inspect.py
 ```
+
+A new runner module must also be added to the `COPY` line of `qiskit-runner/Dockerfile` (the image only contains the files listed there).
 
 ### Adding a Diagnostics Rule
 
