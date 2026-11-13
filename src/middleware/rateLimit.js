@@ -40,3 +40,16 @@ export const extractLimiter = rateLimit({ ...common, limit: 300 });
 
 /** /simulate, /statevector, /noise, /optimize, /inspect (V2-F1): one shared bucket of 30 per minute. */
 export const analyzeLimiter = rateLimit({ ...common, limit: 30 });
+
+/**
+ * Limiter for the unauthenticated /api/auth token routes (V2-AUTH): per client
+ * IP (there is no user yet), generous because every VS Code window refreshes
+ * on its own. `createAuthLimiter` exists so tests can build one with a tiny limit.
+ */
+export const createAuthLimiter = (limit = 30) => rateLimit({ ...common, limit });
+
+/** POST /api/auth/refresh: 30 per minute per IP. */
+export const refreshLimiter = createAuthLimiter(30);
+
+/** /api/auth login, exchange and logout: 30 per minute per IP. */
+export const authFlowLimiter = createAuthLimiter(30);

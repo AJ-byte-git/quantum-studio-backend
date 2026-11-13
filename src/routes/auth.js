@@ -1,107 +1,20 @@
 import express from 'express';
-import { keycloak } from '../config/keycloak.js';
-import { protect, getUser } from '../middleware/auth.js';
+import { redisClient } from '../config/keycloak.js';
+import { protect } from '../middleware/auth.js';
 import { catchAsync } from '../middleware/errorHandler.js';
 import userService from '../services/UserService.js';
+import { createAuthStore } from '../services/authStore.js';
+import { createAuthFlowRouter } from './authFlow.js';
 const router = express.Router();
 
-/**
- * GET /api/auth/login
- * Redirects the browser to the Keycloak login page.
- * After login, Keycloak sends the user back to /api/auth/callback
- * which exchanges the code for a token and forwards it to VS Code.
- */
-router.get('/login', (req, res) => {
-  const redirectParam = req.query.redirect;
-  if (!redirectParam) {
-    return res.status(400).send('Missing `redirect` query parameter.');
-  }
-
-  const backendBase = `http://localhost:${process.env.PORT || 3000}`;
-  const callbackUrl = encodeURIComponent(`${backendBase}/api/auth/callback`);
-  const vscodeRedirect = encodeURIComponent(String(redirectParam));
-
-  const authUrl =
-    `${process.env.KEYCLOAK_URL}/realms/${process.env.KEYCLOAK_REALM}` +
-    `/protocol/openid-connect/auth` +
-    `?client_id=${encodeURIComponent(process.env.KEYCLOAK_CLIENT_ID)}` +
-    `&redirect_uri=${callbackUrl}` +
-    `&response_type=code` +
-    `&scope=openid+profile+email` +
-    `&state=${vscodeRedirect}`;
-
-  res.redirect(authUrl);
-});
+// login, callback, exchange, refresh and POST logout (V2-AUTH): see authFlow.js.
+router.use(createAuthFlowRouter({ store: createAuthStore(redisClient) }));
 
 /**
- * GET /api/auth/callback
- * Keycloak redirects here with ?code=...&state=<vscode-callback-url>
- * We exchange the code for tokens and forward the access_token to VS Code.
- */
-router.get('/callback', catchAsync(async (req, res) => {
-  const { code, state } = req.query;
-  if (!code || !state) {
-    return res.status(400).send('Missing code or state.');
-  }
-
-  const backendBase = `http://localhost:${process.env.PORT || 3000}`;
-  const callbackUrl = `${backendBase}/api/auth/callback`;
-  const tokenEndpoint =
-    `${process.env.KEYCLOAK_URL}/realms/${process.env.KEYCLOAK_REALM}/protocol/openid-connect/token`;
-
-  // Exchange auth code for tokens via POST to Keycloak
-  const params = new URLSearchParams({
-    grant_type: 'authorization_code',
-    client_id: process.env.KEYCLOAK_CLIENT_ID,
-    client_secret: process.env.KEYCLOAK_CLIENT_SECRET || '',
-    redirect_uri: callbackUrl,
-    code: String(code),
-  });
-
-  const tokenRes = await fetch(tokenEndpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: params.toString(),
-  });
-
-  if (!tokenRes.ok) {
-    const err = await tokenRes.text();
-    console.error('[auth/callback] Token exchange failed:', err);
-    return res.status(500).send('Token exchange failed.');
-  }
-
-  const tokens = await tokenRes.json();
-  const accessToken = tokens.access_token;
-
-  // Forward the token to the VS Code local callback server
-  const vscodeCallbackUrl = new URL(decodeURIComponent(String(state)));
-  vscodeCallbackUrl.searchParams.set('token', accessToken);
-
-  // Show success page + auto-redirect VS Code
-  res.send(`<!DOCTYPE html>
-    <html>
-    <head>
-      <title>Quantum Studio – Signed In</title>
-      <style>
-        body { font-family: system-ui, sans-serif; display: flex; flex-direction: column;
-               align-items: center; justify-content: center; height: 100vh; margin: 0;
-               background: #1e1e2e; color: #cdd6f4; }
-        h1 { font-size: 2rem; } p { opacity: 0.6; }
-      </style>
-    </head>
-    <body>
-      <h1>✅ Signed in!</h1>
-      <p>Returning to VS Code…</p>
-      <script>
-        window.location.href = ${JSON.stringify(vscodeCallbackUrl.toString())};
-        setTimeout(() => window.close(), 3000);
-      </script>
-    </body>
-    </html>`);
-}));
-
-/**
- * GET /api/auth/logout
+ * GET /api/auth/logout — browser front-channel logout, kept for compatibility.
+ * The extension no longer uses it (it calls POST /logout, see authFlow.js).
+ * Note: keycloak-connect's own logout middleware (src/index.js) answers this
+ * path first for GET, so this handler only runs if that middleware is moved.
  */
 router.get('/logout', (req, res) => {
   const logoutUrl = `${process.env.KEYCLOAK_URL}/realms/${process.env.KEYCLOAK_REALM}/protocol/openid-connect/logout`;
