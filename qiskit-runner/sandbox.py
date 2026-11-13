@@ -3,7 +3,7 @@ sandbox — shared helpers for the qiskit-runner subprocess scripts
 ==================================================================
 
 Used by ``circuit_extractor.py`` (``/extract``) and ``circuit_analyzer.py``
-(``/simulate``, ``/statevector``, ``/noise``, ``/optimize``). Both run in a
+(``/simulate``, ``/statevector``, ``/noise``, ``/optimize``, ``/inspect``). Both run in a
 short-lived job process forked from the warm pool (``pool.py`` / ``job.py``),
 or as standalone scripts for debugging; nothing here is imported by the Flask
 process itself.
@@ -46,12 +46,14 @@ NON_GATE_OPS = {"measure", "barrier", "reset", "delay"}
 class SandboxError(Exception):
     """A failure with an error code from spec §12.2."""
 
-    def __init__(self, code: str, message: str, line: int | None = None, rule: str | None = None):
+    def __init__(self, code: str, message: str, line: int | None = None, rule: str | None = None,
+                 parameters: list | None = None):
         super().__init__(message)
         self.code = code
         self.message = message
         self.line = line   # 1-based line of a runtime error in the user's code (V2-F3)
         self.rule = rule   # diagnostics rule id of the error, e.g. "compose-width" (V2-F3)
+        self.parameters = parameters   # UNBOUND_PARAMETERS: the unbound parameter names (V2-F1)
 
 
 # ─────────────────────────────────────────────────────────────────────────────

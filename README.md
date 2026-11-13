@@ -59,6 +59,7 @@ The backend coordinates between:
 - Proxy endpoints to the qiskit-runner container (Qiskit 2.6.2 / Aer 0.18.2, pinned)
 - `extract`: per-circuit metadata (qubits, gates, depth, QASM, text drawing, ...), plus the source line of each instruction and where each one sits in the text drawing
 - Analysis: `simulate`, `statevector`, `noise` and `optimize`
+- `inspect`: the state after every instruction of a circuit (top amplitudes and per-qubit Bloch vectors), for the extension's step-through State Inspector
 - Per-user rate limits, structured error codes, timeouts for invalid code and slow runs
 
 ### AI Chat Integration
@@ -300,6 +301,7 @@ A request without a valid token to a protected route gets a plain-text **403**.
 | `/api/circuit/statevector` | POST | JWT | Final statevector |
 | `/api/circuit/noise` | POST | JWT | Simulate under a noise model |
 | `/api/circuit/optimize` | POST | JWT | Transpile at optimization level 0–3 |
+| `/api/circuit/inspect` | POST | JWT | Every step of a circuit's unitary prefix: amplitudes and Bloch vectors (≤ 12 qubits, ≤ 200 steps) |
 
 Errors use the envelope `{ "status": "fail" | "error", "error": "...", "code": "..." }`. Details of each request body are in `BACKEND_ARCHITECTURE.md`.
 

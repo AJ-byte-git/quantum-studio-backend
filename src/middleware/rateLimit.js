@@ -38,5 +38,5 @@ const common = {
 /** /extract: 300 requests per minute. */
 export const extractLimiter = rateLimit({ ...common, limit: 300 });
 
-/** /simulate, /statevector, /noise, /optimize: one shared bucket of 30 per minute. */
+/** /simulate, /statevector, /noise, /optimize, /inspect (V2-F1): one shared bucket of 30 per minute. */
 export const analyzeLimiter = rateLimit({ ...common, limit: 30 });

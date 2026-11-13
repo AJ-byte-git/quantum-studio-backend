@@ -13,6 +13,8 @@ const router = express.Router();
 
 const MAX_CODE_CHARS = 100_000;
 const MAX_SHOTS = 100_000;
+const MAX_PARAMETER_VALUES = 1_000;     // /inspect `parameterValues` entries (V2-F1)
+const MAX_PARAMETER_NAME_CHARS = 200;
 const NOISE_MODELS = ['depolarizing', 'bit_flip', 'phase_flip', 'thermal_relaxation', 'readout'];
 const CIRCUIT_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -96,6 +98,31 @@ function optionalSeed(body) {
 
 const withSeed = (payload, seed) => (seed === undefined ? payload : { ...payload, seed });
 
+/**
+ * Optional `parameterValues` (V2-F1): `{ "<parameter name>": number }`. The
+ * runner binds them when every parameter of the circuit has a value; F4 adds
+ * the UI that sends them.
+ */
+function optionalParameterValues(body) {
+  const values = body.parameterValues;
+  if (values === undefined || values === null) return undefined;
+  const message = '`parameterValues` must be an object mapping parameter names to numbers '
+    + `(at most ${MAX_PARAMETER_VALUES.toLocaleString('en-US')}).`;
+  if (typeof values !== 'object' || Array.isArray(values)) throw invalid(message);
+  const entries = Object.entries(values);
+  if (entries.length > MAX_PARAMETER_VALUES) throw invalid(message);
+  for (const [name, value] of entries) {
+    // Code points, as the runner counts them.
+    const length = [...name].length;
+    if (length === 0 || length > MAX_PARAMETER_NAME_CHARS || typeof value !== 'number' || !Number.isFinite(value)) {
+      throw invalid(message);
+    }
+  }
+  return values;
+}
+
+const withParameterValues = (payload, values) => (values === undefined ? payload : { ...payload, parameterValues: values });
+
 // ── Routes ──────────────────────────────────────────────────────────────────
 
 /**
@@ -109,8 +136,9 @@ router.post('/extract', protect, extractLimiter, catchAsync(async (req, res) => 
 }));
 
 /**
- * Analysis routes — spec §12.4–§12.7. Each `build` validates the body and
- * returns the runner payload with defaults applied.
+ * Analysis routes — spec §12.4–§12.7, plus `/inspect` (V2 spec §4). Each
+ * `build` validates the body and returns the runner payload with defaults
+ * applied. All share the analysis rate-limit bucket and timeout.
  */
 const ANALYSIS_ROUTES = {
   // §12.4 { code, circuit, shots = 1000, seed? }
@@ -141,6 +169,12 @@ const ANALYSIS_ROUTES = {
     circuit: requireCircuitName(body),
     level: intInRange(body, 'level', 0, 3, 2),
   }),
+
+  // V2 spec §4.3 (F1, State Inspector) { code, circuit, parameterValues? }
+  '/inspect': (body) => withParameterValues({
+    code: requireCode(body),
+    circuit: requireCircuitName(body),
+  }, optionalParameterValues(body)),
 };
 
 for (const [path, build] of Object.entries(ANALYSIS_ROUTES)) {

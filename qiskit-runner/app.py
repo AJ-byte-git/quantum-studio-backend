@@ -12,6 +12,7 @@ HTTP endpoints that the Quantum Studio backend proxies to (spec §12):
     POST /statevector   { code, circuit }
     POST /noise         { code, circuit, model, p, shots?, seed? }
     POST /optimize      { code, circuit, level? }
+    POST /inspect       { code, circuit, parameterValues? }   (V2 spec §4, inspector.py)
         Success: { success: true, circuit, result, meta: { elapsedMs, qiskit, aer } }
         Failure: { success: false, error, code }        (see circuit_analyzer.py)
 
@@ -21,8 +22,9 @@ HTTP endpoints that the Quantum Studio backend proxies to (spec §12):
 
 Error codes → HTTP status: VALIDATION_ERROR 400, CIRCUIT_NOT_FOUND 404,
 PAYLOAD_TOO_LARGE 413, EXECUTION_ERROR / EXECUTION_TIMEOUT /
-UNSUPPORTED_CIRCUIT / LIMIT_EXCEEDED / NO_CIRCUITS 422, RUNNER_BUSY 503
-(with ``Retry-After: 1``), anything else 500 INTERNAL_ERROR.
+UNSUPPORTED_CIRCUIT / LIMIT_EXCEEDED / NO_CIRCUITS / UNBOUND_PARAMETERS 422
+(the last one, from /inspect, also carries ``parameters``: the unbound names),
+RUNNER_BUSY 503 (with ``Retry-After: 1``), anything else 500 INTERNAL_ERROR.
 
 Security notes
 --------------
@@ -71,6 +73,8 @@ SLOT_WAIT_S = 2   # V2 spec §12 GA-1: wait up to 2s for a job slot, then 503 RU
 MAX_CODE_CHARS = 100_000
 MAX_SHOTS = 100_000
 MAX_SAFE_INT = 2**53 - 1   # seeds must survive a round trip through JavaScript
+MAX_PARAMETER_VALUES = 1000      # /inspect `parameterValues` entries (V2-F1)
+MAX_PARAMETER_NAME_CHARS = 200
 NOISE_MODELS = ("depolarizing", "bit_flip", "phase_flip", "thermal_relaxation", "readout")
 CIRCUIT_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
@@ -88,6 +92,7 @@ STATUS_BY_CODE = {
     "UNSUPPORTED_CIRCUIT": 422,
     "LIMIT_EXCEEDED": 422,
     "NO_CIRCUITS": 422,
+    "UNBOUND_PARAMETERS": 422,   # V2-F1 (/inspect); F4 extends it to every analysis op
 }
 
 # The job process's whole environment (the same stripped set the V1 subprocess got).
@@ -279,11 +284,27 @@ def _params_optimize(body):
     return {"level": _int_in_range(body, "level", 0, 3, default=2)}
 
 
+def _params_inspect(body):
+    """Optional ``parameterValues``: ``{ "<parameter name>": number }`` (V2-F1; F4 adds the UI)."""
+    values = body.get("parameterValues")
+    if values is None:
+        return {}
+    message = ("`parameterValues` must be an object mapping parameter names to numbers "
+               f"(at most {MAX_PARAMETER_VALUES:,}).")
+    if not isinstance(values, dict) or len(values) > MAX_PARAMETER_VALUES:
+        raise ValidationError(message)
+    for name, value in values.items():
+        if not isinstance(name, str) or not 0 < len(name) <= MAX_PARAMETER_NAME_CHARS or not _is_number(value):
+            raise ValidationError(message)
+    return {"parameterValues": {name: float(value) for name, value in values.items()}}
+
+
 PARAM_PARSERS = {
     "simulate": _params_simulate,
     "statevector": _params_statevector,
     "noise": _params_noise,
     "optimize": _params_optimize,
+    "inspect": _params_inspect,
 }
 
 
@@ -383,6 +404,12 @@ def noise():
 @app.route("/optimize", methods=["POST"])
 def optimize():
     return _analysis_route("optimize")
+
+
+@app.route("/inspect", methods=["POST"])
+def inspect_steps():
+    """Step-through State Inspector (V2 spec §4): every step of the circuit's unitary prefix."""
+    return _analysis_route("inspect")
 
 
 # ── Development server ────────────────────────────────────────────────────────
