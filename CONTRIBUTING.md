@@ -334,7 +334,7 @@ To get `$JWT_TOKEN`, sign in from the VS Code extension; the token is returned t
 
 ### Automated Tests
 
-There are no automated tests for the Node API yet: `npm run test` is a placeholder that prints an error and exits 1.
+The Node API has one test file so far: `npm test` runs `test/auth.test.js` (Node's built-in test runner, Node 20+), which exercises the sign-in token flow (`src/routes/authFlow.js`: redirect validation, single-use state, one-time code exchange, refresh, logout, no secrets in logs) against a fake Keycloak and a fake Redis. It needs no Docker. Other routes have no automated tests yet.
 
 The runner has two test files. `qiskit-runner/test_diagnostics.py` covers the quantum diagnostics (every rule, `bodyLines`, runtime-error lines); `qiskit-runner/test_inspect.py` covers the State Inspector (`/inspect`: steps, the stop rule, limits, parameters, and every step of random circuits against `Statevector` and `partial_trace`). Run them in the runner image, with the source mounted:
 
