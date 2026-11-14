@@ -121,7 +121,7 @@ test('parseLoopbackRedirect accepts only http loopback with an explicit port', (
   for (const bad of [
     'https://evil.example', 'https://127.0.0.1:5000/cb', 'http://evil.com:80', 'http://evil.com:5000/cb',
     'javascript:alert(1)', 'http://127.0.0.1/cb', 'http://localhost/cb', 'http://localhost:80/cb',
-    'http://127.0.0.1:5000@evil.com:80/', 'http://user:pw@127.0.0.1:5000/', 'http://127.0.0.1.evil.com:5000/',
+    'http://127.0.0.1:5000@evil.com:80/', 'http://user:pw@127.0.0.1:5000/', 'http://127.0.0.1.evil.com:5000/', // ggignore: fake credential-in-URL inputs that must be rejected
     'http://localhost.evil.com:5000/', 'http://[::1]:5000/', 'data:text/html,x', 'file:///etc/passwd',
     '', 'not a url', undefined, null, 42, ['http://127.0.0.1:5000/'],
   ]) {

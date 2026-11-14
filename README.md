@@ -128,6 +128,7 @@ Follow these steps in order on a fresh clone. Everything runs on your own machin
 
 - **Git**
 - **Docker** with **Compose v2** (`docker compose version` must work). Docker runs PostgreSQL, Redis, Keycloak and the Qiskit runner.
+- **Redis 6.2 or newer** (the `redis:7` image in `docker-compose.yml` qualifies). Sign-in uses the `GETDEL` command, which older Redis versions don't have. If you point `REDIS_URL` at your own Redis, check it with `redis-cli INFO server`.
 - **Node.js 20 LTS or newer** (`node --version`) with npm. The API itself runs on the host, not in Docker.
 - `openssl` (to generate secrets; any 64-hex-character random string works instead).
 
@@ -435,7 +436,7 @@ Check the `DB_*` values (or `DATABASE_URL`) in `.env` and confirm PostgreSQL is 
 Verify `KEYCLOAK_CLIENT_ID` and `KEYCLOAK_CLIENT_SECRET` match the Keycloak admin console (client → **Credentials**), that the redirect URI is exactly `http://localhost:3000/api/auth/callback`, and restart the API after editing `.env`.
 
 ### Signed Out Right After Signing In, or "Keycloak issued no refresh token"
-See the token and `offline_access` notes at the end of [step 7](#7-keycloak-setup). The sign-in needs Redis (it parks the one-time code there for 60 seconds), so check `docker compose ps` too.
+See the token and `offline_access` notes at the end of [step 7](#7-keycloak-setup). The sign-in needs Redis 6.2 or newer (it parks the one-time code there for 60 seconds and reads it with `GETDEL`), so check `docker compose ps` too.
 
 ### Circuit Extraction Unavailable
 Check the runner: `curl http://localhost:5001/health`, and confirm `QISKIT_RUNNER_URL` points to port **5001**. If it isn't running: `docker compose --profile qiskit up -d qiskit-runner`.

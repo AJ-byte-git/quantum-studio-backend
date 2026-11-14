@@ -246,7 +246,7 @@ About a minute before the access token ends (or after a 401/403) the extension P
 to /api/auth/refresh, which calls Keycloak with grant_type=refresh_token (client id + secret stay here)
 ```
 
-**Redis keys** (written only through the API's own Redis client; read with `GETDEL`, so each is single use; needs Redis 6.2+):
+**Redis keys** (written only through the API's own Redis client; read with `GETDEL`, so each is single use; **needs Redis 6.2+**):
 
 | Key | Value | TTL |
 |-----|-------|-----|
