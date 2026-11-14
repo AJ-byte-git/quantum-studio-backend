@@ -53,7 +53,8 @@ The backend coordinates between:
 - OpenID Connect (OIDC) via Keycloak
 - JWT bearer token validation on protected routes
 - Session management with Redis
-- The VS Code extension keeps the token in VS Code's SecretStorage; sign in again when it expires
+- **Stay signed in for 30 days.** The sign-in asks Keycloak for `offline_access`, and the extension refreshes its short-lived access token through the backend (the client secret never leaves the API). Closing VS Code doesn't sign you out; 30 days without use, or **Sign out**, does
+- The VS Code extension keeps its tokens in VS Code's SecretStorage only; tokens never travel in a URL
 
 ### Circuit Extraction
 - Proxy endpoints to the qiskit-runner container (Qiskit 2.6.2 / Aer 0.18.2, pinned)
@@ -211,6 +212,19 @@ Users sign in through Keycloak, so you need a realm, a client and a user. This i
 
 If you changed `PORT` in `.env`, use that port in the redirect URI. The API builds the callback URL as `http://localhost:<PORT>/api/auth/callback`.
 
+**Token lifetimes (Realm settings → Tokens, and Sessions).** The defaults work; nothing here needs changing:
+
+| Setting | Effect |
+|---------|--------|
+| **Access Token Lifespan** (default 5 min is fine) | How long one access token is valid. The extension refreshes it silently about a minute before it ends. |
+| **Offline Session Idle** (default 30 days) | How long a sign-in survives without use. This is the "remember me" period: the extension signs in with an *offline* refresh token, so it keeps working across VS Code restarts until it has been idle this long. |
+| **Offline Session Max** (default off) | Left disabled, so the sign-in does not end after a fixed total time. |
+| **Revoke Refresh Token** (default off) | If you turn it on, Keycloak rotates the refresh token on every refresh. The extension stores the new one, so both settings work. |
+
+**`offline_access`** must be allowed for the client. In Keycloak 24 it is an *optional client scope* of every new client and a default role of new users, so nothing needs changing. If sign-in stops with "Keycloak issued no refresh token" in the API log, open the client → **Client scopes** and make sure `offline_access` is listed (type *Optional*), and that the user has the `offline_access` realm role.
+
+**Signing out** ends the Keycloak session behind the extension's tokens (the API calls Keycloak's logout and revoke endpoints; no browser tab opens), so the next sign-in asks for the password again.
+
 ### 8. Start the API
 
 ```bash
@@ -284,13 +298,16 @@ quantum-studio-backend/
 
 | Endpoint | Method | Auth | Purpose |
 |----------|--------|------|---------|
-| `/api/auth/login` | GET | No | Initiate Keycloak login |
-| `/api/auth/callback` | GET | No | OAuth2 callback |
-| `/api/auth/logout` | GET | No | Logout + Keycloak redirect |
+| `/api/auth/login?redirect=<url>&nonce=<n>` | GET | No | Start the Keycloak login. `redirect` must be `http://127.0.0.1:<port>/…` or `http://localhost:<port>/…` (otherwise 400) |
+| `/api/auth/callback` | GET | No | Keycloak's return URL: exchanges the code, then sends the browser to `<redirect>?code=<one-time code>` |
+| `/api/auth/exchange` | POST | No | `{ code }` → `{ accessToken, refreshToken, expiresIn, refreshExpiresIn }`, once |
+| `/api/auth/refresh` | POST | No | `{ refreshToken }` → new tokens (30 per minute per IP) |
+| `/api/auth/logout` | POST | No | `{ refreshToken }` → 204; ends the Keycloak session (used by the extension) |
+| `/api/auth/logout` | GET | No | Browser logout + Keycloak redirect (kept for compatibility) |
 | `/api/auth/me` | GET | JWT | Get current user profile |
 | `/api/auth/token` | GET | JWT | Return the current access token |
 
-A request without a valid token to a protected route gets a plain-text **403**.
+A request without a valid token to a protected route gets a plain-text **403**. The token routes answer with `INVALID_AUTH_CODE` (400), `REFRESH_EXPIRED` (401) and `AUTH_UNAVAILABLE` (502); see [BACKEND_ARCHITECTURE.md](BACKEND_ARCHITECTURE.md).
 
 ### Circuit Extraction and Analysis
 
@@ -416,6 +433,9 @@ Check the `DB_*` values (or `DATABASE_URL`) in `.env` and confirm PostgreSQL is 
 
 ### Keycloak Authentication Failed
 Verify `KEYCLOAK_CLIENT_ID` and `KEYCLOAK_CLIENT_SECRET` match the Keycloak admin console (client → **Credentials**), that the redirect URI is exactly `http://localhost:3000/api/auth/callback`, and restart the API after editing `.env`.
+
+### Signed Out Right After Signing In, or "Keycloak issued no refresh token"
+See the token and `offline_access` notes at the end of [step 7](#7-keycloak-setup). The sign-in needs Redis (it parks the one-time code there for 60 seconds), so check `docker compose ps` too.
 
 ### Circuit Extraction Unavailable
 Check the runner: `curl http://localhost:5001/health`, and confirm `QISKIT_RUNNER_URL` points to port **5001**. If it isn't running: `docker compose --profile qiskit up -d qiskit-runner`.

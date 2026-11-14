@@ -113,7 +113,7 @@ Knex (`src/config/db.js`) does not connect at boot; the pool opens its first con
 ```
 /                   → { message, health }
 /health             → { status: "ok", timestamp }
-/api/auth/*         → Keycloak login / callback / logout / me / token
+/api/auth/*         → Keycloak login / callback / exchange / refresh / logout / me / token
 /api/projects/*     → Project sync
 /api/users/*        → Users
 /api/api-keys/*     → Encrypted AI provider keys
@@ -198,15 +198,18 @@ Client receives: { "status": "fail" | "error", "error": "<message>", "code"?: "<
 
 ### Auth Routes (`/api/auth/*`)
 
-**File**: `src/routes/auth.js`
+**Files**: `src/routes/auth.js` (me, token, browser logout), `src/routes/authFlow.js` (the sign-in token flow), `src/services/authStore.js` (Redis records)
 
 ```
-GET    /api/auth/login?redirect=<url>  → Redirect the browser to the Keycloak login page
-GET    /api/auth/callback              → Exchange the authorization code for tokens, hand the access token to the redirect URL
-GET    /api/auth/logout                → Destroy the session, redirect to Keycloak logout
-GET    /api/auth/logged-out            → "Signed out" page
-GET    /api/auth/me                    → Current user profile (protected; upserts the user)
-GET    /api/auth/token                 → Raw access token of the current grant (protected)
+GET    /api/auth/login?redirect=<url>&nonce=<n>  → Validate the redirect, store state + PKCE verifier, redirect to Keycloak
+GET    /api/auth/callback                        → Single-use state, code exchange, tokens parked under a one-time code
+POST   /api/auth/exchange   { code }             → The tokens, once
+POST   /api/auth/refresh    { refreshToken }     → New tokens (30/min per IP)
+POST   /api/auth/logout     { refreshToken }     → 204; ends the Keycloak session (+ offline session)
+GET    /api/auth/logout                          → Browser logout, kept for compatibility (answered by keycloak-connect's logout handler)
+GET    /api/auth/logged-out                      → "Signed out" page
+GET    /api/auth/me                              → Current user profile (protected; upserts the user)
+GET    /api/auth/token                           → Raw access token of the current grant (protected)
 ```
 
 **Flow** (the `redirect` URL is a short-lived local HTTP server started by the extension):
@@ -214,26 +217,55 @@ GET    /api/auth/token                 → Raw access token of the current grant
 ```
 User clicks "Sign in" in VS Code
     ↓
-Extension starts a local server on a free port and opens
-    http://localhost:3000/api/auth/login?redirect=http://localhost:<port>/callback
+Extension starts a local server on 127.0.0.1:<port>/callback/<random secret> and opens
+    http://localhost:3000/api/auth/login?redirect=<that URL>&nonce=<n>
     ↓
-Backend redirects the browser to
+Backend accepts `redirect` only if it is http://127.0.0.1:<port>/… or http://localhost:<port>/…
+(explicit port; anything else → 400). It makes a random 256-bit `state` and a PKCE verifier,
+stores { redirect, nonce, verifier } in Redis (auth:state:<state>, 10 min), and redirects to
     ${KEYCLOAK_URL}/realms/${KEYCLOAK_REALM}/protocol/openid-connect/auth
-    (client_id=KEYCLOAK_CLIENT_ID, redirect_uri=http://localhost:<PORT>/api/auth/callback,
-     state=<the extension's redirect URL>)
+    (client_id, redirect_uri=http://localhost:<PORT>/api/auth/callback, state=<random>,
+     scope=openid profile email offline_access, code_challenge=S256(verifier))
     ↓
 User authenticates with Keycloak
     ↓
 Keycloak redirects to /api/auth/callback?code=...&state=...
     ↓
-Backend POSTs the code + KEYCLOAK_CLIENT_SECRET to the realm's token endpoint
+Backend takes and deletes auth:state:<state> (single use; unknown or expired → 400 page),
+POSTs the code + code_verifier + KEYCLOAK_CLIENT_SECRET to the realm's token endpoint
     ↓
-Backend shows a "Signed in" page that redirects to <state>?token=<access_token>
+Backend stores { accessToken, refreshToken, expiresIn, refreshExpiresIn } in Redis under a random
+one-time auth:code:<code> (60 s) and shows a "Signed in" page that goes to <redirect>?code=<code>&nonce=<n>
+(no token is ever in a URL)
     ↓
-Extension stores the token in SecretStorage
+Extension's local server checks the path secret and nonce, then POSTs { code } to /api/auth/exchange
     ↓
-All subsequent requests include: Authorization: Bearer <token>
+Extension stores both tokens in SecretStorage; all later requests send Authorization: Bearer <access token>
+    ↓
+About a minute before the access token ends (or after a 401/403) the extension POSTs { refreshToken }
+to /api/auth/refresh, which calls Keycloak with grant_type=refresh_token (client id + secret stay here)
 ```
+
+**Redis keys** (written only through the API's own Redis client; read with `GETDEL`, so each is single use; needs Redis 6.2+):
+
+| Key | Value | TTL |
+|-----|-------|-----|
+| `auth:state:<state>` | `{ redirect, nonce, verifier }` | 10 minutes |
+| `auth:code:<code>` | `{ accessToken, refreshToken, expiresIn, refreshExpiresIn }` | 60 seconds |
+
+**Error codes** (JSON envelope `{ status, error, code }`):
+
+| Code | Status | When |
+|------|--------|------|
+| `VALIDATION_ERROR` | 400 | `redirect` not a loopback URL with a port, bad `nonce`, bad body |
+| `INVALID_AUTH_CODE` | 400 | `/exchange` with an unknown, used, expired or malformed code |
+| `REFRESH_EXPIRED` | 401 | `/refresh`: Keycloak says `invalid_grant` (idle for 30 days, signed out, revoked). The client must sign the user out |
+| `AUTH_UNAVAILABLE` | 502 | `/refresh` or `/logout`: Keycloak unreachable or refused for a reason that isn't the user's. The client keeps its tokens and retries later |
+| `RATE_LIMITED` | 429 | More than 30 token requests a minute from one IP |
+
+**Logging**: tokens, codes, `state`, PKCE verifiers and the client secret are never logged, and request bodies of `/exchange`, `/refresh` and `/logout` are never echoed. The error handler logs the method and path without the query string (the callback URL carries a code). Keycloak failures are logged as a status and the OAuth error name only. Bodies on these routes are limited to 16 KB.
+
+**Logout**: `POST /logout` calls Keycloak's logout endpoint with the refresh token, then its revoke endpoint, which together end the session and the offline session. It answers 204 even if Keycloak no longer knows the token, and 502 `AUTH_UNAVAILABLE` only when Keycloak can't be reached. In `src/index.js` the `keycloak-connect` logout handler (which answers the path `/api/auth/logout` for every method with a browser redirect) is skipped for POST so this route is reached; GET keeps its old behaviour.
 
 `KEYCLOAK_URL` has **no** `/auth` prefix on Keycloak 24 (for example `http://localhost:8080`). The redirect URI `http://localhost:3000/api/auth/callback` must be registered on the Keycloak client; see the README ("Keycloak setup").
 
@@ -627,7 +659,7 @@ Valid?   → req.kauth.grant.access_token.content populated (sub, email, ...)
 Invalid / missing / expired → 403 "Access denied" (plain text, not JSON)
 ```
 
-The extension treats both 401 and 403 as "sign in again". There is no server-side token refresh: when the access token expires, the user signs in again.
+The access token is short-lived (5 minutes in the default realm). The extension keeps a Keycloak *offline* refresh token and renews the access token through `POST /api/auth/refresh`; the client secret stays on the server. A 401/403 makes the extension refresh once and retry once. Only `REFRESH_EXPIRED` (the refresh token itself is no longer valid, e.g. 30 days idle) sends the user back to sign in.
 
 ### Protected Route Pattern
 
@@ -684,7 +716,7 @@ All Errors
 - Node system error codes (`ECONNREFUSED`, …) are never exposed as `code`.
 - A request whose client disconnected (`CLIENT_CLOSED`) gets no response and is not logged.
 
-Authentication failures are the exception: `keycloak-connect` answers a missing or invalid token with a plain-text **403** ("Access denied") before the handler runs, so clients must treat 401 and 403 alike.
+Authentication failures are the exception: `keycloak-connect` answers a missing or invalid token with a plain-text **403** ("Access denied") before the handler runs, so clients must treat 401 and 403 alike (the extension refreshes its token once and retries before deciding the user is signed out).
 
 ### Throwing Errors
 
@@ -742,7 +774,7 @@ const [users, projects] = await Promise.all([
 
 ### Caching
 
-There is no application-level cache today. Redis is used only for sessions (`connect-redis`).
+There is no application-level cache today. Redis holds sessions (`connect-redis`) and the short-lived sign-in records under the `auth:` prefix (60 seconds to 10 minutes).
 
 ### Request Timeout
 
@@ -838,7 +870,7 @@ Session Management:
   User makes request → Session retrieved from Redis
   User logout → Session deleted from Redis
   
-Redis is used for sessions only (`REDIS_URL`); no data is cached.
+Redis holds sessions and the short-lived `auth:state:*` / `auth:code:*` sign-in records (`REDIS_URL`); no data is cached.
 ```
 
 ---

@@ -36,6 +36,8 @@ if (corsOrigins.length > 0) {
 // Circuit routes accept up to 100,000 characters of code (spec §12.8), which can
 // exceed the default 100kb once JSON-escaped. Must come before the global parser.
 app.use('/api/circuit', express.json({ limit: '1mb' }));
+// Auth bodies are a code or a token (a few KB at most).
+app.use('/api/auth', express.json({ limit: '16kb' }));
 app.use(express.json());
 
 // ── Boot sequence ──
@@ -55,7 +57,12 @@ async function start() {
 
   // 2. Session + Keycloak (must come before routes)
   app.use(sessionMiddleware);
-  app.use(keycloak.middleware({ logout: '/api/auth/logout', admin: '/' }));
+  // keycloak-connect answers its `logout` path for every HTTP method with a browser redirect.
+  // POST /api/auth/logout is the extension's back-channel logout (V2-AUTH), so it skips this
+  // middleware; GET /api/auth/logout keeps the old behaviour.
+  const keycloakMiddleware = express.Router().use(keycloak.middleware({ logout: '/api/auth/logout', admin: '/' }));
+  app.use((req, res, next) =>
+    req.method === 'POST' && req.path === '/api/auth/logout' ? next() : keycloakMiddleware(req, res, next));
 
   // ── Routes ──
   app.get("/", (_req, res) => {

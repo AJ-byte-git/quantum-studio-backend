@@ -53,7 +53,8 @@ export const errorHandler = (err, req, res, next) => {
   if (code === 'CLIENT_CLOSED') return;
 
   // Log the error for the developer
-  console.error(`[Error] ${req.method} ${req.url} — ${message}${code ? ` (${code})` : ''}`);
+  // Path only: query strings can carry one-time sign-in codes and state (/api/auth/callback).
+  console.error(`[Error] ${req.method} ${req.originalUrl.split('?')[0]} — ${message}${code ? ` (${code})` : ''}`);
   if (status === 500) {
     console.error(err.stack);
   }
