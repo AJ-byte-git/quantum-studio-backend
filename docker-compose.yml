@@ -71,9 +71,9 @@ services:
       - "127.0.0.1:5001:5001"
     environment:
       EXEC_TIMEOUT: "5"           # seconds per user code execution (/extract)
-      ANALYZE_TIMEOUT: "20"       # seconds per analysis run (/simulate, /statevector, /noise, /optimize, /inspect)
+      ANALYZE_TIMEOUT: "20"       # seconds per analysis run (/simulate, /statevector, /noise, /optimize, /inspect, /observable, /sweep)
       MAX_SIM_QUBITS: "20"        # qubit cap for /simulate and /noise
-      MAX_SV_QUBITS: "16"         # qubit cap for /statevector
+      MAX_SV_QUBITS: "16"         # qubit cap for /statevector (also caps /observable and /sweep, which use at most 16)
       MAX_CONCURRENT_JOBS: "4"    # jobs running at once; others wait up to 2s, then 503 RUNNER_BUSY
     # ── Resource limits ─────────────────────────────────────────────────────
     # Prevents runaway user code from consuming all host resources.

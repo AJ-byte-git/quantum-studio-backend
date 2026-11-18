@@ -65,6 +65,7 @@ applied through their definition, recursively.
 import numpy as np
 from qiskit.circuit import ControlFlowOp, Gate, Instruction
 
+from binding import bind_parameters
 from sandbox import SandboxError
 
 MAX_QUBITS = 12            # V2 spec §4.3
@@ -73,8 +74,6 @@ TOP_AMPLITUDES = 16        # V2 spec §4.2
 MIN_PROBABILITY = 1e-6     # V2 spec §4.2
 DENSE_MAX_QUBITS = 6       # larger gates go through their definition (see "Evolution")
 MAX_DEFINITION_DEPTH = 32  # nesting of definitions followed before giving up
-MAX_PARAMETER_NAMES = 1000 # names returned with UNBOUND_PARAMETERS
-NAMES_IN_MESSAGE = 10      # names listed in the UNBOUND_PARAMETERS message
 
 NO_STATE_CHANGE = frozenset({"barrier", "delay"})
 FLOW_NAMES = frozenset({"if_else", "for_loop", "while_loop", "switch_case", "box"})
@@ -265,33 +264,6 @@ def _qubit_labels(qc) -> list:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Parameters
-# ─────────────────────────────────────────────────────────────────────────────
-
-def _bind(qc, values):
-    """
-    *qc* with every parameter bound from *values* (name → number), or *qc*
-    itself if it has none. Missing names raise 422 UNBOUND_PARAMETERS with the
-    missing names in ``parameters``; names the circuit does not use are ignored.
-    """
-    params = list(qc.parameters)   # sorted by name (ParameterVector elements by index)
-    if not params:
-        return qc
-    values = values if isinstance(values, dict) else {}
-    missing = [p.name for p in params if p.name not in values]
-    if missing:
-        shown = ", ".join(missing[:NAMES_IN_MESSAGE])
-        if len(missing) > NAMES_IN_MESSAGE:
-            shown += f" and {len(missing) - NAMES_IN_MESSAGE} more"
-        raise SandboxError(
-            "UNBOUND_PARAMETERS",
-            f"This circuit has unbound parameters: {shown}",
-            parameters=missing[:MAX_PARAMETER_NAMES],
-        )
-    return qc.assign_parameters({p: float(values[p.name]) for p in params}, inplace=False)
-
-
-# ─────────────────────────────────────────────────────────────────────────────
 # Entry point
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -307,7 +279,7 @@ def inspect_circuit(qc, params: dict, lines=None) -> dict:
             f"The Inspector is limited to {MAX_QUBITS} qubits (circuit has {n}).",
         )
     # Binding keeps the instructions and their order, so `lines` still lines up.
-    bound = _bind(qc, (params or {}).get("parameterValues"))
+    bound = bind_parameters(qc, (params or {}).get("parameterValues"))
 
     psi = np.zeros(1 << n, dtype=complex)
     psi[0] = np.exp(1j * float(bound.global_phase)) if bound.global_phase else 1.0

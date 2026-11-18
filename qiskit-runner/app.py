@@ -8,11 +8,13 @@ HTTP endpoints that the Quantum Studio backend proxies to (spec §12):
         Body:    { "code": "<user python source>" }
         Returns: { success, circuits, error[, code] }   (see circuit_extractor.py)
 
-    POST /simulate      { code, circuit, shots?, seed? }
-    POST /statevector   { code, circuit }
-    POST /noise         { code, circuit, model, p, shots?, seed? }
-    POST /optimize      { code, circuit, level? }
+    POST /simulate      { code, circuit, shots?, seed?, parameterValues? }
+    POST /statevector   { code, circuit, parameterValues? }
+    POST /noise         { code, circuit, model, p, shots?, seed?, parameterValues? }
+    POST /optimize      { code, circuit, level?, parameterValues? }
     POST /inspect       { code, circuit, parameterValues? }   (V2 spec §4, inspector.py)
+    POST /observable    { code, circuit, observable, parameterValues? }   (V2 spec §7, observable.py)
+    POST /sweep         { code, circuit, observable, parameter, start, stop, points, parameterValues? }
         Success: { success: true, circuit, result, meta: { elapsedMs, qiskit, aer } }
         Failure: { success: false, error, code }        (see circuit_analyzer.py)
 
@@ -23,7 +25,7 @@ HTTP endpoints that the Quantum Studio backend proxies to (spec §12):
 Error codes → HTTP status: VALIDATION_ERROR 400, CIRCUIT_NOT_FOUND 404,
 PAYLOAD_TOO_LARGE 413, EXECUTION_ERROR / EXECUTION_TIMEOUT /
 UNSUPPORTED_CIRCUIT / LIMIT_EXCEEDED / NO_CIRCUITS / UNBOUND_PARAMETERS 422
-(the last one, from /inspect, also carries ``parameters``: the unbound names),
+(the last one, from every analysis op, also carries ``parameters``: the unbound names),
 RUNNER_BUSY 503 (with ``Retry-After: 1``), anything else 500 INTERNAL_ERROR.
 
 Security notes
@@ -73,8 +75,11 @@ SLOT_WAIT_S = 2   # V2 spec §12 GA-1: wait up to 2s for a job slot, then 503 RU
 MAX_CODE_CHARS = 100_000
 MAX_SHOTS = 100_000
 MAX_SAFE_INT = 2**53 - 1   # seeds must survive a round trip through JavaScript
-MAX_PARAMETER_VALUES = 1000      # /inspect `parameterValues` entries (V2-F1)
+MAX_PARAMETER_VALUES = 1000      # `parameterValues` entries (V2-F1; every analysis op since V2-F4)
 MAX_PARAMETER_NAME_CHARS = 200
+MAX_OBSERVABLE_CHARS = 1000      # /observable and /sweep `observable` (V2-F4; observable.py owns the rest of the rules)
+MIN_SWEEP_POINTS = 2
+MAX_SWEEP_POINTS = 50
 NOISE_MODELS = ("depolarizing", "bit_flip", "phase_flip", "thermal_relaxation", "readout")
 CIRCUIT_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
@@ -92,7 +97,7 @@ STATUS_BY_CODE = {
     "UNSUPPORTED_CIRCUIT": 422,
     "LIMIT_EXCEEDED": 422,
     "NO_CIRCUITS": 422,
-    "UNBOUND_PARAMETERS": 422,   # V2-F1 (/inspect); F4 extends it to every analysis op
+    "UNBOUND_PARAMETERS": 422,   # V2-F1 (/inspect); V2-F4 extends it to every analysis op
 }
 
 # The job process's whole environment (the same stripped set the V1 subprocess got).
@@ -132,7 +137,10 @@ def _run_job(kind: str, payload, timeout: int):
     if isinstance(body, dict) and body.get("success") is True:
         return 200, body, out.elapsed_ms
     if isinstance(body, dict) and body.get("code") in STATUS_BY_CODE:
-        return STATUS_BY_CODE[body["code"]], body, out.elapsed_ms
+        # An error may override its code's usual status (V2-F4: the mid-circuit
+        # measurement error is a 422 VALIDATION_ERROR, not a 400).
+        status = body.pop("httpStatus", None)
+        return (status if status in (400, 422) else STATUS_BY_CODE[body["code"]]), body, out.elapsed_ms
     if isinstance(body, dict) and body.get("error"):
         return 500, {**body, "code": "INTERNAL_ERROR"}, out.elapsed_ms
 
@@ -284,8 +292,8 @@ def _params_optimize(body):
     return {"level": _int_in_range(body, "level", 0, 3, default=2)}
 
 
-def _params_inspect(body):
-    """Optional ``parameterValues``: ``{ "<parameter name>": number }`` (V2-F1; F4 adds the UI)."""
+def _parameter_values(body):
+    """Optional ``parameterValues``: ``{ "<parameter name>": number }``, accepted by every analysis op (V2-F4)."""
     values = body.get("parameterValues")
     if values is None:
         return {}
@@ -299,12 +307,47 @@ def _params_inspect(body):
     return {"parameterValues": {name: float(value) for name, value in values.items()}}
 
 
+def _params_inspect(body):
+    return {}
+
+
+def _observable_text(body):
+    text = body.get("observable")
+    if not isinstance(text, str) or not text.strip():
+        raise ValidationError("`observable` is required, e.g. \"ZZ\" or \"Z0 Z1\".")
+    if len(text) > MAX_OBSERVABLE_CHARS:
+        raise ValidationError(
+            f"`observable` is too long ({len(text):,} characters; the limit is {MAX_OBSERVABLE_CHARS:,}).")
+    return text
+
+
+def _params_observable(body):
+    return {"observable": _observable_text(body)}
+
+
+def _params_sweep(body):
+    observable = _observable_text(body)
+    name = body.get("parameter")
+    if not isinstance(name, str) or not 0 < len(name) <= MAX_PARAMETER_NAME_CHARS:
+        raise ValidationError("`parameter` is required: the name of the parameter to sweep.")
+    start, stop = body.get("start"), body.get("stop")
+    if not _is_number(start) or not _is_number(stop):
+        raise ValidationError("`start` and `stop` must be finite numbers.")
+    if start == stop:
+        raise ValidationError("`start` and `stop` must differ.")
+    points = _int_in_range(body, "points", MIN_SWEEP_POINTS, MAX_SWEEP_POINTS)
+    return {"observable": observable, "parameter": name, "start": float(start), "stop": float(stop),
+            "points": points}
+
+
 PARAM_PARSERS = {
     "simulate": _params_simulate,
     "statevector": _params_statevector,
     "noise": _params_noise,
     "optimize": _params_optimize,
     "inspect": _params_inspect,
+    "observable": _params_observable,
+    "sweep": _params_sweep,
 }
 
 
@@ -357,7 +400,7 @@ def _analysis_route(op: str):
         body = _require_body()
         code = _require_code(body)
         circuit = _require_circuit(body)
-        params = PARAM_PARSERS[op](body)
+        params = {**PARAM_PARSERS[op](body), **_parameter_values(body)}
     except ValidationError as exc:
         return jsonify({"success": False, "error": exc.message, "code": exc.code}), \
             STATUS_BY_CODE[exc.code]
@@ -410,6 +453,18 @@ def optimize():
 def inspect_steps():
     """Step-through State Inspector (V2 spec §4): every step of the circuit's unitary prefix."""
     return _analysis_route("inspect")
+
+
+@app.route("/observable", methods=["POST"])
+def observable():
+    """⟨O⟩ for a Pauli observable on the (parameter-bound) circuit (V2 spec §7)."""
+    return _analysis_route("observable")
+
+
+@app.route("/sweep", methods=["POST"])
+def sweep():
+    """⟨O⟩ against one parameter (V2 spec §7)."""
+    return _analysis_route("sweep")
 
 
 # ── Development server ────────────────────────────────────────────────────────
