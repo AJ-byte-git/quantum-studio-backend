@@ -276,12 +276,14 @@ to /api/auth/refresh, which calls Keycloak with grant_type=refresh_token (client
 
 ```
 POST   /api/circuit/extract       (protected, 300 req/min)   { code }
-POST   /api/circuit/simulate      (protected, 30 req/min*)   { code, circuit, shots = 1000, seed? }
-POST   /api/circuit/statevector   (protected, 30 req/min*)   { code, circuit }
-POST   /api/circuit/noise         (protected, 30 req/min*)   { code, circuit, model, p, shots = 1000, seed? }
-POST   /api/circuit/optimize      (protected, 30 req/min*)   { code, circuit, level = 2 }
+POST   /api/circuit/simulate      (protected, 30 req/min*)   { code, circuit, shots = 1000, seed?, parameterValues? }
+POST   /api/circuit/statevector   (protected, 30 req/min*)   { code, circuit, parameterValues? }
+POST   /api/circuit/noise         (protected, 30 req/min*)   { code, circuit, model, p, shots = 1000, seed?, parameterValues? }
+POST   /api/circuit/optimize      (protected, 30 req/min*)   { code, circuit, level = 2, parameterValues? }
 POST   /api/circuit/inspect       (protected, 30 req/min*)   { code, circuit, parameterValues? }   (V2-F1, State Inspector)
-* the five analysis routes share one bucket
+POST   /api/circuit/observable    (protected, 30 req/min*)   { code, circuit, observable, parameterValues? }   (V2-F4, ⟨O⟩)
+POST   /api/circuit/sweep         (protected, 30 req/min*)   { code, circuit, observable, parameter, start, stop, points, parameterValues? }   (V2-F4)
+* the seven analysis routes share one bucket
 ```
 
 **Flow** (every route: `protect` → limiter → handler):
@@ -295,7 +297,9 @@ express-rate-limit (key: Keycloak sub, fallback IP)   → 429 RATE_LIMITED + Ret
     ↓
 Validation: code 1–100,000 code points, circuit ^[A-Za-z_][A-Za-z0-9_]*$,
             shots 1–100,000, p 0–0.5, level 0–3, model ∈ 5 models, seed safe integer,
-            parameterValues: object of ≤ 1,000 { name (1–200 code points): finite number }
+            parameterValues (every analysis route): object of ≤ 1,000 { name (1–200 code points): finite number },
+            observable: non-empty string, ≤ 1,000 code points (the runner owns the syntax rules),
+            sweep: parameter (1–200 code points), start/stop finite and different, points integer 2–50
             → 400 VALIDATION_ERROR / 413 PAYLOAD_TOO_LARGE
     ↓
 callRunner(path, payload, { timeoutMs, res })
@@ -316,15 +320,17 @@ callRunner(path, payload, { timeoutMs, res })
 
 | Module | Role |
 |--------|------|
-| `app.py` | Flask app served by gunicorn (`gthread`): `/health`, `/extract`, `/simulate`, `/statevector`, `/noise`, `/optimize`, `/inspect`. Validates requests, runs each one as a job in the warm pool with a timeout (`EXEC_TIMEOUT` 5 s for extract, `ANALYZE_TIMEOUT` 20 s for analysis), and maps the outcome to an HTTP status and error code |
+| `app.py` | Flask app served by gunicorn (`gthread`): `/health`, `/extract`, `/simulate`, `/statevector`, `/noise`, `/optimize`, `/inspect`, `/observable`, `/sweep`. Validates requests, runs each one as a job in the warm pool with a timeout (`EXEC_TIMEOUT` 5 s for extract, `ANALYZE_TIMEOUT` 20 s for analysis), and maps the outcome to an HTTP status and error code |
 | `pool.py` | The warm pool (execution model below): forkserver with Qiskit preloaded, one fresh process per job, job slots (`MAX_CONCURRENT_JOBS`), timeout and process-group kill, self-healing, `/health` pool info |
 | `job.py` | Runs inside each job process: own session, stripped environment, not dumpable, fd-level output isolation, then the extractor or analyzer; sends one JSON result frame back through a pipe |
 | `sandbox.py` | Imported inside the job process: executes the user code in a fresh namespace, keeps user output away from the result channel at fd level, turns failures into error codes (with the line of a runtime error, and a plain-English message for compose/append width mistakes), finds circuits and computes stats. For `/extract` it also records the source line of every instruction, including those inside control-flow blocks (`lines`, `bodyLines`, below) |
-| `circuit_extractor.py` | `/extract`: `name, qasm, textDraw, num_qubits, num_gates, framework, depth, tCount, twoQubitGates, numClbits, unusedQubits, hasMeasurements, ops, lines, drawingMap, creationLine, diagnostics` per circuit, in definition order |
+| `circuit_extractor.py` | `/extract`: `name, qasm, textDraw, num_qubits, num_gates, framework, depth, tCount, twoQubitGates, numClbits, unusedQubits, hasMeasurements, ops, lines, drawingMap, creationLine, diagnostics, parameters` per circuit, in definition order |
 | `diagnostics.py` | `/extract`: the quantum lint rules (registry; `diagnostics` below) |
 | `drawing_map.py` | `/extract`: `textDraw` plus `drawingMap`, the characters of the drawing each instruction occupies (below) |
-| `circuit_analyzer.py` | Simulate (AerSimulator; `measure_all` on a copy if the circuit has no measurements), statevector (final measurements removed, ≤ 64 terms), noise (5 Aer noise models on the circuit transpiled to `rz, sx, x, cx` at level 0; Hellinger fidelity), optimize (preset pass manager, level 0 vs requested level), inspect (`inspector.py`; the user code runs with line tracking on, for each step's `line`) |
+| `circuit_analyzer.py` | Simulate (AerSimulator; `measure_all` on a copy if the circuit has no measurements), statevector (final measurements removed, ≤ 64 terms), noise (5 Aer noise models on the circuit transpiled to `rz, sx, x, cx` at level 0; Hellinger fidelity), optimize (preset pass manager, level 0 vs requested level), inspect (`inspector.py`; the user code runs with line tracking on, for each step's `line`), observable and sweep (`observable.py`). It binds `parameterValues` for the ops that do not bind themselves (below) |
 | `inspector.py` | `/inspect`: the step-through State Inspector (below): the state after every instruction of one circuit, with top amplitudes and per-qubit Bloch vectors |
+| `binding.py` | The one parameter binder every analysis op uses, and the `parameters` list of `/extract` (Parameters, below) |
+| `observable.py` | `/observable` and `/sweep`: the observable parser (two syntaxes), final-measurement stripping, exact ⟨O⟩ (below) |
 
 Limits (set in `docker-compose.yml`): `MAX_SIM_QUBITS` 20, `MAX_SV_QUBITS` 16, `MAX_CONCURRENT_JOBS` 4, `cpus` 1.0, memory 1 GB, `pids` 256 (processes + threads). Raising a qubit cap roughly doubles the memory needed per extra qubit. The runner is published on `127.0.0.1:5001` only. Image `python:3.12.16-slim` with pinned `qiskit==2.6.2`, `qiskit-aer==0.18.2`, `flask==3.1.3`, `gunicorn==26.2.0`.
 
@@ -334,7 +340,7 @@ Build and start (on some networks `docker compose build` hangs at pip because Py
 docker build --network host -t quantum-studio-backend-qiskit-runner ./qiskit-runner
 docker compose --profile qiskit up -d qiskit-runner
 curl -s localhost:5001/health
-# {"pool":{"inFlight":0,"max":4,"preloaded":["qiskit","qiskit_aer","qiskit.quantum_info","qiskit.transpiler","numpy"],"ready":true},
+# {"pool":{"inFlight":0,"max":4,"preloaded":["qiskit","qiskit_aer","qiskit.quantum_info","qiskit.transpiler","numpy","sandbox","diagnostics","binding"],"ready":true},
 #  "python":"3.12.16","qiskit":"2.6.2","status":"ok"}
 ```
 
@@ -342,7 +348,7 @@ curl -s localhost:5001/health
 
 Importing Qiskit takes about a second, so the runner does it once instead of in every request:
 
-- **Forkserver.** gunicorn's worker starts a multiprocessing *forkserver* at boot. It imports `PRELOAD_MODULES` once (`qiskit`, `qiskit_aer`, `qiskit.quantum_info`, `qiskit.transpiler`, `numpy`; one list in `pool.py`) and stays single-threaded, so forking it is safe.
+- **Forkserver.** gunicorn's worker starts a multiprocessing *forkserver* at boot. It imports `PRELOAD_MODULES` once (`qiskit`, `qiskit_aer`, `qiskit.quantum_info`, `qiskit.transpiler`, `numpy`, and the runner's own `sandbox`, `diagnostics` and `binding`; one list in `pool.py`) and stays single-threaded, so forking it is safe.
 - **One brand-new process per request.** Every job is forked from the forkserver (copy-on-write, ready in milliseconds), handles one request, and exits. A process is never reused, so user code cannot leak globals or monkeypatches into the next request. In the child, `job.py` calls `os.setsid()` (own process group), resets `os.environ` to the stripped environment (`PATH`, `HOME=/tmp`, `PYTHONDONTWRITEBYTECODE`, `PYTHONUNBUFFERED`), makes itself not dumpable, points fd 0/1 at `/dev/null` and fd 2 at a pipe to the parent, then runs the extractor or analyzer.
 - **Result channel.** The child writes one length-prefixed JSON frame to a pipe; the parent parses it with `json.loads` and never unpickles data from a job. The parent reads the pipe *before* waiting for the child (large results cannot deadlock) and stops at the deadline.
 - **Ending a job.** The parent always kills the child's whole process group (`os.killpg`), which also removes anything the user code spawned. Past the timeout the request returns `422 EXECUTION_TIMEOUT`.
@@ -421,6 +427,30 @@ Messages name qubits `q0` and bits `c0`, or `reg[i]` for a register with another
 
 Cost of this feature (1 CPU, old and new image side by side, p50 of 20 sequential requests after 1 warm-up, 3 runs): Bell 13.7 → 13.2 ms, a 200-gate circuit 33.5 → 34.4 ms (+2.7%). The pool now also preloads `sandbox` and `diagnostics` in the forkserver (`PRELOAD_MODULES`), which removes their import time (about 0.5 ms) from every request; without it the same measurement was +5% (Bell) and +4.6% (200 gates).
 
+#### Parameters, ⟨O⟩ and sweeps (`/observable`, `/sweep`, V2-F4)
+
+**`parameters` in `/extract`.** Each circuit lists its free parameters as `parameters: [{ "name": "θ" }]`, in **Qiskit's order** (`qc.parameters`: sorted by name; the elements of a `ParameterVector` as `θ[0]`, `θ[1]`, … in index order, so `v[2]` comes before `v[10]`); `[]` when there are none (at most 1,000 entries, the size of `parameterValues`). It is the last key of the circuit object: every earlier field is unchanged. The webview's parameter strip is built from it.
+
+**One binder (`binding.py`).** `bind_parameters(qc, values, keep=())` is what `/inspect` used since V2-F1, generalised. `analyze()` calls it for `/simulate`, `/statevector` and `/noise`; `/inspect`, `/observable` and `/sweep` call it themselves because they need the *unbound* circuit first (to map source lines, and for `/sweep` to leave one parameter free). `parameterValues` is `{ "<parameter name>": number }` on **every analysis route** (≤ 1,000 finite numbers; NaN/Infinity/non-numbers → `400 VALIDATION_ERROR`):
+
+- every parameter needs a value; the missing ones give **`422 UNBOUND_PARAMETERS`** with exactly those names in `parameters` (the message lists 10 and "and N more"). This replaces the old `UNSUPPORTED_CIRCUIT` "unbound parameter" error of `/simulate`, `/statevector` and `/noise`;
+- names the circuit does not use are ignored; a circuit without parameters ignores `parameterValues`;
+- **`/optimize`**: with `parameterValues` (non-empty) the **bound** circuit is transpiled, so `rx(0)` can vanish and the counts describe that point. With none, and a circuit that has parameters, it behaves as before V2-F4: the circuit is transpiled **unbound** (the transpiler handles free parameters; the counts are structural). The webview always sends the strip's values, so Analyze shows the bound counts. Partial values → `UNBOUND_PARAMETERS` for the rest.
+
+**`POST /observable { code, circuit, observable, parameterValues? }`** → `result: { expectation, imag?, numQubits, terms }`. **`POST /sweep { code, circuit, observable, parameter, start, stop, points, parameterValues? }`** → `result: { parameter, points: [{ value, expectation }], numQubits, terms }`. Both are **exact and ideal**: the statevector of the bound circuit and `SparsePauliOp`; no shots, no noise.
+
+- **Observable syntax** (one form per expression, detected automatically; the webview mirrors the rules in `observable-parser.js` for instant feedback, the runner's message wins). A sum of terms, each an optional **real** coefficient (`2`, `-0.25`, `1e-3`) and a Pauli string; `P` is a capital `I X Y Z`:
+  - *Dense, Qiskit order*: `ZZ`, `0.5*XX + 0.5*ZI`. One label per term with **one letter per qubit; the rightmost letter is qubit 0** (on 2 qubits `ZI` is Z on qubit 1, `IZ` is Z on qubit 0).
+  - *Sparse*: `Z0 Z1`, `0.5*X0 - 0.25*Z1 Y2`: factors `<P><qubit>` separated by spaces or `*`; qubits not named get `I`; a qubit may appear once per term.
+  - Limits: ≤ 1,000 characters, ≤ 64 terms. Complex coefficients (`-1j*ZZ`) are rejected. Every problem is a `400 VALIDATION_ERROR` with a precise message, e.g. *Label 'ZZZ' has 3 letters but the circuit has 2 qubits…*, *Qubit index 5 in 'Z5' is out of range…*, *This mixes dense labels (like ZZ) with per-qubit factors (like Z0). Use one form.*
+- **Final measurements** (and trailing barriers) are removed automatically. A measurement is final when nothing but a barrier or another final measurement follows it on its qubit (Qiskit's `remove_final_measurements` rule). A measurement, reset or control-flow block that is not final → **`422 VALIDATION_ERROR`** "Observable needs a circuit without mid-circuit measurement (line N)" (the only `VALIDATION_ERROR` that is a 422: the runner's `STATUS_BY_CODE` says 400, and `SandboxError(status=422)` overrides it).
+- **Result**: `expectation` is the real part rounded to 6 decimals; `imag` appears only if |Im| > 1e-9 (never for real coefficients: the operator is Hermitian). `terms` counts the terms as typed.
+- **Limits**: ≤ **16 qubits**, or the runner's `MAX_SV_QUBITS` if lower (it is 16 by default, the same cap as `/statevector`), else `422 LIMIT_EXCEEDED`; 0 qubits → `400`. Same analysis job, timeout (`ANALYZE_TIMEOUT`) and rate-limit bucket as the other analysis routes.
+- **Sweep**: `points` 2–**50**, `start` ≠ `stop` (descending is fine), all finite; both ends are included exactly. `parameter` must be one of the circuit's (`400 VALIDATION_ERROR` naming the real ones); every *other* parameter must be in `parameterValues` (a value for the swept one is ignored), else `UNBOUND_PARAMETERS` naming the missing. The observable and the stripped, partly bound circuit are built **once**; each point binds one number (`assign_parameters`) and evolves the statevector. **No transpile per point.**
+- **Cost** (this machine, 1 CPU container): 10 qubits, 100 gates, 50 points ≈ **0.2 s** (194–204 ms over HTTP); one ⟨O⟩ on that circuit ≈ 6 ms in the job; 16 qubits × 50 points ≈ 6.7 s (inside the 20 s `ANALYZE_TIMEOUT`). `/extract` is unchanged (Bell 13.3 → 13.5 ms, 200 gates 34.6 → 34.3 ms, old and new image side by side). The forkserver also preloads `binding`.
+
+**Tests**: `qiskit-runner/test_parameters.py` (140 checks): `parameters` in `/extract` (names, order, `ParameterVector`), binding on every op, `UNBOUND_PARAMETERS` naming only the missing, both syntaxes and every error, qubit order (`ZI` vs `Z1`), measurement stripping and the mid-circuit error, sweep shape and limits, the HTTP layer through Flask's test client and the real pool, and ⟨O⟩ (both syntaxes) and sweeps on 60 random 1–6-qubit circuits against `Statevector.expectation_value` **and** the dense matrix ⟨ψ|O|ψ⟩. It runs like the other two (CONTRIBUTING.md).
+
 #### State Inspector (`/inspect`, V2-F1)
 
 `POST /inspect { code, circuit, parameterValues? }` runs as an analysis job (warm pool, `ANALYZE_TIMEOUT`) and returns, in the usual analysis envelope, **every step** of one circuit at once, so the extension can scrub without another request:
@@ -441,7 +471,7 @@ Cost of this feature (1 CPU, old and new image side by side, p50 of 20 sequentia
 - **Steps.** Step 0 is |0…0⟩ (`index`/`op` null; it carries the circuit's global phase, so the last step equals `Statevector(qc)`). Step *k* is the state **after** `qc.data[k-1]`; `index` is that instruction's position in `qc.data`, the same index as `/extract`'s `lines` and `drawingMap`, and `op.line` comes from `lines`. One step per top-level instruction: a library or composite gate (`QFT(4)` composed in, an appended sub-circuit) is one step; `barrier` and `delay` are steps with no state change. `qubitLabels` are the names the text drawing uses; `numInstructions` is `len(qc.data)`; `totalNonZero` counts every basis state above the threshold, listed or not (additions to the V2 spec §4.3 draft).
 - **Stop rule.** The run stops *before* the first `measure`, `reset`, control-flow block (`if_test`, `for_loop`, `while_loop`, `switch`, `box`) or other non-unitary instruction (`initialize`, a sub-circuit that measures, an opaque instruction): `stoppedAt { index, name, line, reason }`, reason `measure` | `reset` | `control-flow` | `non-unitary` | `unsupported` (a gate with neither a matrix nor a definition). The steps before it are complete, so a trailing `measure_all()` still shows every gate (and its barrier).
 - **Limits.** ≤ **12 qubits** (else `422 LIMIT_EXCEEDED`), ≤ **200 instructions** evaluated (`truncated: true` beyond; the instruction right after the cap is still checked, so a measurement there gives `stoppedAt` instead). Amplitudes: the top **16** by probability, only those with probability > **1e-6**, ties in basis order, values rounded to 6 decimals. `basis` is little-endian, as everywhere in Qiskit: **qubit 0 is the rightmost character**.
-- **Parameters.** A circuit with unbound parameters returns **`422 UNBOUND_PARAMETERS`** with the names: `{ success: false, code: "UNBOUND_PARAMETERS", error: "This circuit has unbound parameters: θ, φ", parameters: ["θ", "φ"] }` (sorted as `qc.parameters` sorts them; the message lists 10 and "and N more"). With `parameterValues` for every parameter the circuit is bound (`assign_parameters`) and inspected; names the circuit does not use are ignored, and missing ones are reported as above. F4 extends `parameterValues` and `UNBOUND_PARAMETERS` to the other analysis routes.
+- **Parameters.** A circuit with unbound parameters returns **`422 UNBOUND_PARAMETERS`** with the names: `{ success: false, code: "UNBOUND_PARAMETERS", error: "This circuit has unbound parameters: θ, φ", parameters: ["θ", "φ"] }` (sorted as `qc.parameters` sorts them; the message lists 10 and "and N more"). With `parameterValues` for every parameter the circuit is bound (`assign_parameters`) and inspected; names the circuit does not use are ignored, and missing ones are reported as above. V2-F4 extended `parameterValues` and `UNBOUND_PARAMETERS` to every analysis route (next section).
 
 **Bloch vectors** come from each qubit's 2×2 reduced density matrix, computed straight from the statevector: the full `DensityMatrix` is never built (at 12 qubits it would be 4096² complex entries, 268 MB per step). For qubit *q* the amplitudes are viewed (no copy) as an array of shape `(2^(n-1-q), 2, 2^q)`, whose middle axis is qubit *q*; with `a0 = ψ[:, 0, :]`, `a1 = ψ[:, 1, :]`:
 
@@ -709,7 +739,7 @@ All Errors
   "code": "CIRCUIT_NOT_FOUND",   // only for AppErrors and body-parser errors
   "line": 7,                     // only for EXECUTION_ERROR from a runtime exception (V2-F3)
   "rule": "compose-width",       // only for a compose/append width mistake (V2-F3)
-  "parameters": ["θ", "φ"] }     // only for 422 UNBOUND_PARAMETERS from /inspect (V2-F1; strings, ≤ 1,000)
+  "parameters": ["θ", "φ"] }     // only for 422 UNBOUND_PARAMETERS, from every analysis route (V2-F1/F4; strings, ≤ 1,000)
 ```
 
 - Body-parser errors on any route get codes too: too large → `413 PAYLOAD_TOO_LARGE`, malformed JSON → `400 VALIDATION_ERROR`.
@@ -782,7 +812,7 @@ Calls to qiskit-runner go through `callRunner()` (`src/services/qiskitRunner.js`
 
 ### Rate Limiting
 
-`src/middleware/rateLimit.js`, `express-rate-limit` 7.5.0, in memory (single instance): `/extract` 300 requests/min; `/simulate`, `/statevector`, `/noise`, `/optimize`, `/inspect` share 30 requests/min. Keyed by Keycloak `sub`, falling back to the client IP. Over the limit: `429 RATE_LIMITED` with `Retry-After`.
+`src/middleware/rateLimit.js`, `express-rate-limit` 7.5.0, in memory (single instance): `/extract` 300 requests/min; `/simulate`, `/statevector`, `/noise`, `/optimize`, `/inspect`, `/observable`, `/sweep` share 30 requests/min. Keyed by Keycloak `sub`, falling back to the client IP. Over the limit: `429 RATE_LIMITED` with `Retry-After`.
 
 ---
 

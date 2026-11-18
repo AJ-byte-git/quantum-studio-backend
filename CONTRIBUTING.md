@@ -334,15 +334,17 @@ To get `$JWT_TOKEN`, sign in from the VS Code extension; the token is returned t
 
 ### Automated Tests
 
-The Node API has one test file so far: `npm test` runs `test/auth.test.js` (Node's built-in test runner, Node 20+), which exercises the sign-in token flow (`src/routes/authFlow.js`: redirect validation, single-use state, one-time code exchange, refresh, logout, no secrets in logs) against a fake Keycloak and a fake Redis. It needs no Docker. Other routes have no automated tests yet.
+`npm test` runs two test files with Node's built-in test runner (Node 20+); neither needs Docker. `test/auth.test.js` exercises the sign-in token flow (`src/routes/authFlow.js`: redirect validation, single-use state, one-time code exchange, refresh, logout, no secrets in logs) against a fake Keycloak and a fake Redis. `test/circuit-routes.test.js` (V2-F4) runs the real `/api/circuit` router against a fake runner and a stubbed `protect`: `parameterValues` on every analysis route, the `/observable` and `/sweep` validation and payloads, and the runner's `UNBOUND_PARAMETERS` / 422 errors passing through. Other routes have no automated tests yet.
 
-The runner has two test files. `qiskit-runner/test_diagnostics.py` covers the quantum diagnostics (every rule, `bodyLines`, runtime-error lines); `qiskit-runner/test_inspect.py` covers the State Inspector (`/inspect`: steps, the stop rule, limits, parameters, and every step of random circuits against `Statevector` and `partial_trace`). Run them in the runner image, with the source mounted:
+The runner has three test files. `qiskit-runner/test_diagnostics.py` covers the quantum diagnostics (every rule, `bodyLines`, runtime-error lines); `qiskit-runner/test_inspect.py` covers the State Inspector (`/inspect`: steps, the stop rule, limits, parameters, and every step of random circuits against `Statevector` and `partial_trace`); `qiskit-runner/test_parameters.py` covers parameters, `/observable` and `/sweep` (binding on every op, both observable syntaxes, qubit order, measurement stripping, sweep limits, the HTTP layer, and random circuits against `Statevector.expectation_value`). Run them in the runner image, with the source mounted:
 
 ```bash
 docker run --rm -v "$PWD/qiskit-runner":/runner:ro --entrypoint python \
   quantum-studio-backend-qiskit-runner /runner/test_diagnostics.py
 docker run --rm -v "$PWD/qiskit-runner":/runner:ro --entrypoint python \
   quantum-studio-backend-qiskit-runner /runner/test_inspect.py
+docker run --rm -v "$PWD/qiskit-runner":/runner:ro --entrypoint python \
+  quantum-studio-backend-qiskit-runner /runner/test_parameters.py
 ```
 
 A new runner module must also be added to the `COPY` line of `qiskit-runner/Dockerfile` (the image only contains the files listed there).
