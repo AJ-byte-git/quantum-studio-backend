@@ -3,13 +3,14 @@
 #
 # Lightweight Python container that:
 #   1. Receives user Python code via HTTP POST (/extract, /simulate,
-#      /statevector, /noise, /optimize, /inspect)
+#      /statevector, /noise, /optimize, /inspect, /observable, /sweep)
 #   2. Executes it in a fresh process forked from a warm forkserver that has
 #      Qiskit preloaded (pool.py, job.py, sandbox.py); one process per request
 #   3. /extract: returns QASM, a text drawing and metrics per QuantumCircuit
 #      (circuit_extractor.py); analysis routes run Aer / quantum_info /
 #      transpiler operations on one circuit (circuit_analyzer.py; the
-#      step-through State Inspector is inspector.py)
+#      step-through State Inspector is inspector.py; ⟨O⟩ and sweeps are
+#      observable.py; every op binds parameterValues through binding.py)
 #   4. Returns structured JSON to the backend API
 #
 # Build:   docker compose build qiskit-runner
@@ -52,7 +53,8 @@ RUN groupadd --gid 1000 runner && \
 WORKDIR /app
 
 # Copy application code
-COPY sandbox.py circuit_extractor.py circuit_analyzer.py diagnostics.py drawing_map.py inspector.py job.py pool.py ./
+COPY sandbox.py circuit_extractor.py circuit_analyzer.py diagnostics.py drawing_map.py inspector.py \
+     binding.py observable.py job.py pool.py ./
 COPY app.py .
 
 # Byte-compile the runner's modules now. Each job process imports the

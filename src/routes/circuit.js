@@ -1,7 +1,7 @@
 import express from 'express';
 import { protect } from '../middleware/auth.js';
 import { catchAsync, AppError } from '../middleware/errorHandler.js';
-import { extractLimiter, analyzeLimiter } from '../middleware/rateLimit.js';
+import { extractLimiter, analyzeLimiter, interactiveLimiter } from '../middleware/rateLimit.js';
 import { callRunner } from '../services/qiskitRunner.js';
 
 /**
@@ -13,8 +13,11 @@ const router = express.Router();
 
 const MAX_CODE_CHARS = 100_000;
 const MAX_SHOTS = 100_000;
-const MAX_PARAMETER_VALUES = 1_000;     // /inspect `parameterValues` entries (V2-F1)
+const MAX_PARAMETER_VALUES = 1_000;     // `parameterValues` entries (V2-F1; every analysis op since V2-F4)
 const MAX_PARAMETER_NAME_CHARS = 200;
+const MAX_OBSERVABLE_CHARS = 1_000;     // /observable, /sweep `observable` (V2-F4)
+const MIN_SWEEP_POINTS = 2;
+const MAX_SWEEP_POINTS = 50;
 const NOISE_MODELS = ['depolarizing', 'bit_flip', 'phase_flip', 'thermal_relaxation', 'readout'];
 const CIRCUIT_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -99,9 +102,9 @@ function optionalSeed(body) {
 const withSeed = (payload, seed) => (seed === undefined ? payload : { ...payload, seed });
 
 /**
- * Optional `parameterValues` (V2-F1): `{ "<parameter name>": number }`. The
- * runner binds them when every parameter of the circuit has a value; F4 adds
- * the UI that sends them.
+ * Optional `parameterValues` (V2-F1, every analysis op since V2-F4):
+ * `{ "<parameter name>": number }`. The runner binds them (one shared binder);
+ * a circuit with a parameter that has no value gets 422 UNBOUND_PARAMETERS.
  */
 function optionalParameterValues(body) {
   const values = body.parameterValues;
@@ -123,6 +126,33 @@ function optionalParameterValues(body) {
 
 const withParameterValues = (payload, values) => (values === undefined ? payload : { ...payload, parameterValues: values });
 
+/** `observable` (V2-F4): a non-empty string of at most 1,000 characters; the runner owns the syntax rules. */
+function requireObservable(body) {
+  const { observable } = body;
+  if (typeof observable !== 'string' || observable.trim().length === 0) {
+    throw invalid('`observable` is required, e.g. "ZZ" or "Z0 Z1".');
+  }
+  const length = observable.length > MAX_OBSERVABLE_CHARS ? [...observable].length : observable.length;
+  if (length > MAX_OBSERVABLE_CHARS) {
+    throw invalid(`\`observable\` is too long (${length.toLocaleString('en-US')} characters; the limit is ${MAX_OBSERVABLE_CHARS.toLocaleString('en-US')}).`);
+  }
+  return observable;
+}
+
+function requireSweep(body) {
+  const { parameter, start, stop } = body;
+  const length = typeof parameter === 'string' ? [...parameter].length : 0;
+  if (length === 0 || length > MAX_PARAMETER_NAME_CHARS) {
+    throw invalid('`parameter` is required: the name of the parameter to sweep.');
+  }
+  if (typeof start !== 'number' || !Number.isFinite(start) || typeof stop !== 'number' || !Number.isFinite(stop)) {
+    throw invalid('`start` and `stop` must be finite numbers.');
+  }
+  if (start === stop) throw invalid('`start` and `stop` must differ.');
+  const points = intInRange(body, 'points', MIN_SWEEP_POINTS, MAX_SWEEP_POINTS);
+  return { parameter, start, stop, points };
+}
+
 // ── Routes ──────────────────────────────────────────────────────────────────
 
 /**
@@ -136,9 +166,11 @@ router.post('/extract', protect, extractLimiter, catchAsync(async (req, res) => 
 }));
 
 /**
- * Analysis routes — spec §12.4–§12.7, plus `/inspect` (V2 spec §4). Each
+ * Analysis routes — spec §12.4–§12.7, plus `/inspect` (V2 spec §4) and `/observable`,
+ * `/sweep` (V2 spec §7). Each
  * `build` validates the body and returns the runner payload with defaults
- * applied. All share the analysis rate-limit bucket and timeout.
+ * applied. They share the analysis timeout; `/inspect` and `/observable` have their own rate-limit
+ * bucket (120/min), the others share 30/min.
  */
 const ANALYSIS_ROUTES = {
   // §12.4 { code, circuit, shots = 1000, seed? }
@@ -170,16 +202,37 @@ const ANALYSIS_ROUTES = {
     level: intInRange(body, 'level', 0, 3, 2),
   }),
 
-  // V2 spec §4.3 (F1, State Inspector) { code, circuit, parameterValues? }
-  '/inspect': (body) => withParameterValues({
+  // V2 spec §4.3 (F1, State Inspector) { code, circuit }
+  '/inspect': (body) => ({
     code: requireCode(body),
     circuit: requireCircuitName(body),
-  }, optionalParameterValues(body)),
+  }),
+
+  // V2 spec §7 (F4) { code, circuit, observable }: ⟨O⟩ of a Pauli observable (exact, ideal)
+  '/observable': (body) => ({
+    code: requireCode(body),
+    circuit: requireCircuitName(body),
+    observable: requireObservable(body),
+  }),
+
+  // V2 spec §7 (F4) { code, circuit, observable, parameter, start, stop, points }: ⟨O⟩ against one parameter
+  '/sweep': (body) => ({
+    code: requireCode(body),
+    circuit: requireCircuitName(body),
+    observable: requireObservable(body),
+    ...requireSweep(body),
+  }),
 };
 
+// The two routes the extension re-runs by itself while a slider moves have their own, larger bucket.
+const INTERACTIVE_ROUTES = new Set(['/inspect', '/observable']);
+
 for (const [path, build] of Object.entries(ANALYSIS_ROUTES)) {
-  router.post(path, protect, analyzeLimiter, catchAsync(async (req, res) => {
-    const payload = build(bodyOf(req));
+  const limiter = INTERACTIVE_ROUTES.has(path) ? interactiveLimiter : analyzeLimiter;
+  router.post(path, protect, limiter, catchAsync(async (req, res) => {
+    const body = bodyOf(req);
+    // Every analysis op accepts `parameterValues` (V2-F4).
+    const payload = withParameterValues(build(body), optionalParameterValues(body));
     const data = await callRunner(path, payload, { timeoutMs: ANALYZE_TIMEOUT_MS, res });
     res.json(data);
   }));

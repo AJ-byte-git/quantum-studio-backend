@@ -47,13 +47,14 @@ class SandboxError(Exception):
     """A failure with an error code from spec §12.2."""
 
     def __init__(self, code: str, message: str, line: int | None = None, rule: str | None = None,
-                 parameters: list | None = None):
+                 parameters: list | None = None, status: int | None = None):
         super().__init__(message)
         self.code = code
         self.message = message
         self.line = line   # 1-based line of a runtime error in the user's code (V2-F3)
         self.rule = rule   # diagnostics rule id of the error, e.g. "compose-width" (V2-F3)
         self.parameters = parameters   # UNBOUND_PARAMETERS: the unbound parameter names (V2-F1)
+        self.status = status   # HTTP status override for this error (V2-F4: 422 VALIDATION_ERROR for a mid-circuit measurement)
 
 
 # ─────────────────────────────────────────────────────────────────────────────

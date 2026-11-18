@@ -57,6 +57,11 @@ Output Schema
                 "diagnostics":     [ { "rule", "severity": "error"|"warning"|"info",
                                        "message", "line": int | null, "qubits": [int] } ]
                                                  # diagnostics.py (V2-F3)
+                "parameters":      [ { "name": str } ]
+                                                 # the free parameters in Qiskit's order
+                                                 # (qc.parameters; ParameterVector elements as
+                                                 # "θ[0]", "θ[1]", …), [] when none; at most
+                                                 # MAX_PARAMETERS entries (V2-F4; binding.py)
             },
             ...
         ],
@@ -73,6 +78,7 @@ import sys
 
 from qiskit.qasm2 import dumps as qasm2_dumps
 
+from binding import MAX_PARAMETER_NAMES, parameter_names
 from diagnostics import run_diagnostics
 from drawing_map import draw_with_map
 from sandbox import (
@@ -143,6 +149,7 @@ def extract_circuits(code: str) -> dict:
             "drawingMap":      drawing_map,
             "creationLine":    created,
             "diagnostics":     diagnostics,
+            "parameters":      [{"name": name} for name in parameter_names(qc)[:MAX_PARAMETER_NAMES]],
         })
 
     if not circuits:

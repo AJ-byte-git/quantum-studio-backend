@@ -4,7 +4,8 @@ Quantum Circuit Analyzer
 
 Runs one analysis operation on one circuit from the user's code, for
 ``/simulate``, ``/statevector``, ``/noise`` and ``/optimize`` (spec §12.4–§12.7),
-and ``/inspect`` (the step-through State Inspector, V2 spec §4; ``inspector.py``).
+``/inspect`` (the step-through State Inspector, V2 spec §4; ``inspector.py``),
+and ``/observable`` and ``/sweep`` (⟨O⟩ and parameter sweeps, V2 spec §7; ``observable.py``).
 ``app.py`` calls ``run_analysis(request)`` inside a job process forked from the
 warm pool (``pool.py`` / ``job.py``). It can also be run standalone for
 debugging, with the request on stdin and the result on stdout.
@@ -12,10 +13,12 @@ debugging, with the request on stdin and the result on stdout.
 request (a dict; one JSON object on stdin when standalone)::
 
     {
-        "op":      "simulate" | "statevector" | "noise" | "optimize" | "inspect",
+        "op":      "simulate" | "statevector" | "noise" | "optimize" | "inspect"
+                   | "observable" | "sweep",
         "code":    "<python source>",
         "circuit": "<variable name>",
-        "params":  { ... op-specific, already validated by app.py ... },
+        "params":  { ... op-specific, already validated by app.py ...,
+                     "parameterValues": { "<name>": number }   # every op, V2-F4 },
         "limits":  { "maxSimQubits": 20, "maxSvQubits": 16 }
     }
 
@@ -29,7 +32,16 @@ result (a dict; one JSON object on stdout when standalone)::
 
 A failure may also carry ``line`` (a runtime error in the user's code, V2-F3),
 ``rule`` (``"compose-width"``, V2-F3) and, for ``UNBOUND_PARAMETERS``,
-``parameters`` (the unbound names, V2-F1).
+``parameters`` (the unbound names, V2-F1; every op since V2-F4), and
+``httpStatus`` (an HTTP status override that ``app.py`` consumes, V2-F4).
+
+Parameters (V2-F4): ``analyze()`` binds ``params["parameterValues"]`` through
+``binding.bind_parameters`` for simulate, statevector and noise (a circuit with
+unbound parameters → 422 UNBOUND_PARAMETERS). ``/optimize`` transpiles the
+*bound* circuit when values are given and the circuit unbound when none are
+(today's V1/V2 behaviour; the gate counts then include the parametrised gates).
+``/inspect``, ``/observable`` and ``/sweep`` bind themselves because they need
+the unbound circuit for source lines (and ``/sweep`` binds one parameter per point).
 """
 
 import json
@@ -39,6 +51,7 @@ import sys
 
 import numpy as np
 
+from binding import bind_parameters
 from sandbox import (
     SandboxError,
     contains_op,
@@ -252,6 +265,11 @@ def op_optimize(qc, params, limits):
     from qiskit.transpiler import generate_preset_pass_manager
 
     level = int(params.get("level", 2))
+    # Values given → transpile the bound circuit (rx(0) can vanish, so the counts
+    # describe that point). None given → the circuit as written, parameters free:
+    # the transpiler handles those, and the counts are the "structural" ones.
+    if params.get("parameterValues"):
+        qc = bind_parameters(qc, params["parameterValues"])
 
     def compile_at(lvl):
         pm = generate_preset_pass_manager(
@@ -284,16 +302,36 @@ def op_inspect(qc, params, limits):
     return inspect_circuit(qc, params, lines)
 
 
+def op_observable(qc, params, limits):
+    """⟨O⟩ for a Pauli observable (V2 spec §7; see ``observable.py``)."""
+    from observable import op_observable as run
+
+    return run(qc, params, limits)
+
+
+def op_sweep(qc, params, limits):
+    """⟨O⟩ against one parameter (V2 spec §7; see ``observable.py``)."""
+    from observable import op_sweep as run
+
+    return run(qc, params, limits)
+
+
 OPS = {
     "simulate": op_simulate,
     "statevector": op_statevector,
     "noise": op_noise,
     "optimize": op_optimize,
     "inspect": op_inspect,
+    "observable": op_observable,
+    "sweep": op_sweep,
 }
 
 # Ops that need each instruction's source line (sandbox line tracking, V2 spec §3).
-TRACK_LINES_OPS = frozenset({"inspect"})
+TRACK_LINES_OPS = frozenset({"inspect", "observable", "sweep"})
+
+# Ops that bind parameterValues themselves (they need the unbound circuit first).
+# /optimize binds only when values are given (see op_optimize).
+SELF_BINDING_OPS = frozenset({"inspect", "observable", "sweep", "optimize"})
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -312,6 +350,8 @@ def analyze(request: dict) -> dict:
     qc = get_circuit(namespace, request["circuit"])
 
     try:
+        if request["op"] not in SELF_BINDING_OPS:
+            qc = bind_parameters(qc, params.get("parameterValues"))
         return op(qc, params, limits)
     except SandboxError:
         raise
@@ -336,6 +376,8 @@ def run_analysis(request: dict) -> dict:
             out["rule"] = exc.rule
         if exc.parameters is not None:   # UNBOUND_PARAMETERS (V2-F1)
             out["parameters"] = exc.parameters
+        if exc.status is not None:       # HTTP status override, read and removed by app.py (V2-F4)
+            out["httpStatus"] = exc.status
         return out
     except Exception as exc:
         return _internal_error(exc)
