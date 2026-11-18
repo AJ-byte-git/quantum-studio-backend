@@ -61,6 +61,7 @@ The backend coordinates between:
 - `extract`: per-circuit metadata (qubits, gates, depth, QASM, text drawing, ...), plus the source line of each instruction and where each one sits in the text drawing
 - Analysis: `simulate`, `statevector`, `noise` and `optimize`; every analysis route binds `parameterValues` for circuits with symbolic parameters (`Parameter`, `ParameterVector`), and `extract` lists each circuit's parameters
 - `observable` and `sweep`: the exact expectation value ⟨O⟩ of a Pauli observable (Qiskit labels like `ZZ`, or `Z0 Z1` terms), and ⟨O⟩ against one parameter (≤ 50 points)
+- `equivalence`: do two circuits do the same thing? Exact, up to global phase, ≤ 10 qubits; every `optimize` result also carries a layout-aware self-check ("behaviour preserved")
 - `inspect`: the state after every instruction of a circuit (top amplitudes and per-qubit Bloch vectors), for the extension's step-through State Inspector
 - Per-user rate limits, structured error codes, timeouts for invalid code and slow runs
 
@@ -323,6 +324,7 @@ A request without a valid token to a protected route gets a plain-text **403**. 
 | `/api/circuit/inspect` | POST | JWT | Every step of a circuit's unitary prefix: amplitudes and Bloch vectors (≤ 12 qubits, ≤ 200 steps) |
 | `/api/circuit/observable` | POST | JWT | Exact ⟨O⟩ of a Pauli observable for the (parameter-bound) circuit (≤ 16 qubits) |
 | `/api/circuit/sweep` | POST | JWT | ⟨O⟩ at 2–50 values of one parameter (≤ 16 qubits) |
+| `/api/circuit/equivalence` | POST | JWT | Are two circuits of the same file equal up to global phase? Process fidelity if not (≤ 10 qubits) |
 
 Errors use the envelope `{ "status": "fail" | "error", "error": "...", "code": "..." }`. Details of each request body are in `BACKEND_ARCHITECTURE.md`.
 
