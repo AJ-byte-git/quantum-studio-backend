@@ -65,3 +65,21 @@ def bind_parameters(qc, values, keep=()):
     if not wanted:
         return qc
     return qc.assign_parameters({p: float(values[p.name]) for p in wanted}, inplace=False)
+
+
+def bind_parameters_many(circuits, values):
+    """
+    Every circuit of *circuits* bound from the same *values* (the same name gets the
+    same number in each: ``/equivalence``, V2-F6). A circuit without parameters is
+    returned as is. If values are missing, ONE ``UNBOUND_PARAMETERS`` error lists the
+    missing names of all the circuits together (first circuit's order, then new names).
+    """
+    values = values if isinstance(values, dict) else {}
+    missing = []
+    for qc in circuits:
+        for p in qc.parameters:
+            if p.name not in values and p.name not in missing:
+                missing.append(p.name)
+    if missing:
+        raise _unbound_error(missing)
+    return [bind_parameters(qc, values) for qc in circuits]

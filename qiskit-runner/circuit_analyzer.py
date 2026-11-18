@@ -5,7 +5,9 @@ Quantum Circuit Analyzer
 Runs one analysis operation on one circuit from the user's code, for
 ``/simulate``, ``/statevector``, ``/noise`` and ``/optimize`` (spec §12.4–§12.7),
 ``/inspect`` (the step-through State Inspector, V2 spec §4; ``inspector.py``),
-and ``/observable`` and ``/sweep`` (⟨O⟩ and parameter sweeps, V2 spec §7; ``observable.py``).
+``/observable`` and ``/sweep`` (⟨O⟩ and parameter sweeps, V2 spec §7; ``observable.py``),
+and ``/equivalence`` (do two circuits do the same thing, V2 spec §9; ``equivalence.py``, which
+also gives ``/optimize`` its ``selfCheck``).
 ``app.py`` calls ``run_analysis(request)`` inside a job process forked from the
 warm pool (``pool.py`` / ``job.py``). It can also be run standalone for
 debugging, with the request on stdin and the result on stdout.
@@ -14,9 +16,9 @@ request (a dict; one JSON object on stdin when standalone)::
 
     {
         "op":      "simulate" | "statevector" | "noise" | "optimize" | "inspect"
-                   | "observable" | "sweep",
+                   | "observable" | "sweep" | "equivalence",
         "code":    "<python source>",
-        "circuit": "<variable name>",
+        "circuit": "<variable name>",   # "equivalence": "circuitA" and "circuitB" instead
         "params":  { ... op-specific, already validated by app.py ...,
                      "parameterValues": { "<name>": number }   # every op, V2-F4 },
         "limits":  { "maxSimQubits": 20, "maxSvQubits": 16 }
@@ -282,11 +284,15 @@ def op_optimize(qc, params, limits):
     before = compile_at(0)
     after = before if level == 0 else compile_at(level)
 
+    from equivalence import check_optimized
+
     return {
         "level": level,
         "basisGates": sorted(BASIS_GATES),
         "before": _summary(before),
         "after": _summary(after),
+        # V2-F6: the circuit as written (bound) against the optimized one, layout-aware
+        "selfCheck": check_optimized(qc, after, limits),
     }
 
 
@@ -316,6 +322,13 @@ def op_sweep(qc, params, limits):
     return run(qc, params, limits)
 
 
+def op_equivalence(circuits, params, limits):
+    """Do two circuits do the same thing? (V2 spec §9; see ``equivalence.py``). *circuits* = [A, B]."""
+    from equivalence import op_equivalence as run
+
+    return run(circuits, params, limits)
+
+
 OPS = {
     "simulate": op_simulate,
     "statevector": op_statevector,
@@ -324,14 +337,15 @@ OPS = {
     "inspect": op_inspect,
     "observable": op_observable,
     "sweep": op_sweep,
+    "equivalence": op_equivalence,
 }
 
 # Ops that need each instruction's source line (sandbox line tracking, V2 spec §3).
-TRACK_LINES_OPS = frozenset({"inspect", "observable", "sweep"})
+TRACK_LINES_OPS = frozenset({"inspect", "observable", "sweep", "equivalence"})
 
 # Ops that bind parameterValues themselves (they need the unbound circuit first).
 # /optimize binds only when values are given (see op_optimize).
-SELF_BINDING_OPS = frozenset({"inspect", "observable", "sweep", "optimize"})
+SELF_BINDING_OPS = frozenset({"inspect", "observable", "sweep", "optimize", "equivalence"})
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -347,7 +361,10 @@ def analyze(request: dict) -> dict:
     params = request.get("params") or {}
 
     namespace = run_user_code(request["code"], track_lines=request.get("op") in TRACK_LINES_OPS)
-    qc = get_circuit(namespace, request["circuit"])
+    if request["op"] == "equivalence":   # two circuits from the same run (V2-F6)
+        qc = [get_circuit(namespace, request["circuitA"]), get_circuit(namespace, request["circuitB"])]
+    else:
+        qc = get_circuit(namespace, request["circuit"])
 
     try:
         if request["op"] not in SELF_BINDING_OPS:
