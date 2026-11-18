@@ -53,12 +53,12 @@ function requireCode(body) {
   return code;
 }
 
-function requireCircuitName(body) {
-  const { circuit } = body;
-  if (typeof circuit !== 'string' || !CIRCUIT_NAME_RE.test(circuit)) {
-    throw invalid('`circuit` is required and must be a Python variable name.');
+function requireCircuitName(body, field = 'circuit') {
+  const name = body[field];
+  if (typeof name !== 'string' || !CIRCUIT_NAME_RE.test(name)) {
+    throw invalid(`\`${field}\` is required and must be a Python variable name.`);
   }
-  return circuit;
+  return name;
 }
 
 function intInRange(body, field, min, max, defaultValue) {
@@ -166,8 +166,8 @@ router.post('/extract', protect, extractLimiter, catchAsync(async (req, res) => 
 }));
 
 /**
- * Analysis routes — spec §12.4–§12.7, plus `/inspect` (V2 spec §4) and `/observable`,
- * `/sweep` (V2 spec §7). Each
+ * Analysis routes — spec §12.4–§12.7, plus `/inspect` (V2 spec §4), `/observable`,
+ * `/sweep` (V2 spec §7) and `/equivalence` (V2 spec §9). Each
  * `build` validates the body and returns the runner payload with defaults
  * applied. They share the analysis timeout; `/inspect` and `/observable` have their own rate-limit
  * bucket (120/min), the others share 30/min.
@@ -221,6 +221,14 @@ const ANALYSIS_ROUTES = {
     circuit: requireCircuitName(body),
     observable: requireObservable(body),
     ...requireSweep(body),
+  }),
+
+  // V2 spec §9 (F6) { code, circuitA, circuitB }: do two circuits do the same thing? (exact, ≤ 10 qubits;
+  // the shared analysis bucket, not the interactive one: it is a heavy op that only runs on Check)
+  '/equivalence': (body) => ({
+    code: requireCode(body),
+    circuitA: requireCircuitName(body, 'circuitA'),
+    circuitB: requireCircuitName(body, 'circuitB'),
   }),
 };
 
