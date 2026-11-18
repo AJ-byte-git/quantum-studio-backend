@@ -57,11 +57,14 @@ after(() => {
 
 let client = 0;
 
-async function post(route, body) {
+async function post(route, body, ip) {
   received.length = 0;
   const res = await fetch(base + route, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': `10.1.${Math.floor(client / 250)}.${(client++ % 250) + 1}` },
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Forwarded-For': ip ?? `10.1.${Math.floor(client / 250)}.${(client++ % 250) + 1}`,
+    },
     body: JSON.stringify(body),
   });
   return { status: res.status, body: await res.json() };
@@ -144,4 +147,28 @@ test('the runner\'s 422 VALIDATION_ERROR (mid-circuit measurement) keeps its sta
   assert.equal(r.body.code, 'VALIDATION_ERROR');
   assert.match(r.body.error, /mid-circuit measurement \(line 4\)/);
   runnerReply = { status: 200, body: { success: true, circuit: 'qc', result: {}, meta: {} } };
+});
+
+test('rate limits: /inspect and /observable have their own 120/min bucket; the other routes share 30/min', async () => {
+  const ip = '10.9.9.9';
+  const body = { code: CODE, circuit: 'qc' };
+  const obs = { ...body, observable: 'Z0' };
+  const status = async (route, b) => (await post(route, b, ip)).status;
+
+  // The on-demand routes (simulate, statevector, noise, optimize, sweep) share 30 per minute.
+  const sweep = { ...obs, parameter: 'a', start: 0, stop: 1, points: 2 };
+  for (let i = 0; i < 15; i++) assert.equal(await status('/simulate', body), 200);
+  for (let i = 0; i < 15; i++) assert.equal(await status('/sweep', sweep), 200);
+  assert.equal(await status('/statevector', body), 429, 'the 31st on-demand request');
+  assert.equal(await status('/optimize', body), 429);
+
+  // ... and that bucket being empty does not touch the interactive one.
+  for (let i = 0; i < 60; i++) assert.equal(await status('/observable', obs), 200);
+  for (let i = 0; i < 60; i++) assert.equal(await status('/inspect', body), 200);
+  assert.equal(await status('/observable', obs), 429, 'the 121st interactive request');
+  assert.equal(await status('/inspect', body), 429, '/inspect and /observable share their bucket');
+
+  // Buckets are per user: another client is unaffected.
+  assert.equal((await post('/observable', obs, '10.9.9.10')).status, 200);
+  assert.equal((await post('/simulate', body, '10.9.9.10')).status, 200);
 });

@@ -38,8 +38,17 @@ const common = {
 /** /extract: 300 requests per minute. */
 export const extractLimiter = rateLimit({ ...common, limit: 300 });
 
-/** /simulate, /statevector, /noise, /optimize, /inspect (V2-F1): one shared bucket of 30 per minute. */
+/** /simulate, /statevector, /noise, /optimize and /sweep: one shared bucket of 30 per minute (run on demand). */
 export const analyzeLimiter = rateLimit({ ...common, limit: 30 });
+
+/**
+ * /inspect and /observable (V2-F4): their own bucket of 120 per minute per user. The extension re-runs
+ * them by itself, 300 ms after the last slider move (Step mode, the Observable value), so a few minutes
+ * of dragging would empty the 30/min bucket the on-demand cards share. `createInteractiveLimiter` exists
+ * so tests can build one with a tiny limit.
+ */
+export const createInteractiveLimiter = (limit = 120) => rateLimit({ ...common, limit });
+export const interactiveLimiter = createInteractiveLimiter(120);
 
 /**
  * Limiter for the unauthenticated /api/auth token routes (V2-AUTH): per client

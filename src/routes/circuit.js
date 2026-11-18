@@ -1,7 +1,7 @@
 import express from 'express';
 import { protect } from '../middleware/auth.js';
 import { catchAsync, AppError } from '../middleware/errorHandler.js';
-import { extractLimiter, analyzeLimiter } from '../middleware/rateLimit.js';
+import { extractLimiter, analyzeLimiter, interactiveLimiter } from '../middleware/rateLimit.js';
 import { callRunner } from '../services/qiskitRunner.js';
 
 /**
@@ -169,7 +169,8 @@ router.post('/extract', protect, extractLimiter, catchAsync(async (req, res) => 
  * Analysis routes — spec §12.4–§12.7, plus `/inspect` (V2 spec §4) and `/observable`,
  * `/sweep` (V2 spec §7). Each
  * `build` validates the body and returns the runner payload with defaults
- * applied. All share the analysis rate-limit bucket and timeout.
+ * applied. They share the analysis timeout; `/inspect` and `/observable` have their own rate-limit
+ * bucket (120/min), the others share 30/min.
  */
 const ANALYSIS_ROUTES = {
   // §12.4 { code, circuit, shots = 1000, seed? }
@@ -223,8 +224,12 @@ const ANALYSIS_ROUTES = {
   }),
 };
 
+// The two routes the extension re-runs by itself while a slider moves have their own, larger bucket.
+const INTERACTIVE_ROUTES = new Set(['/inspect', '/observable']);
+
 for (const [path, build] of Object.entries(ANALYSIS_ROUTES)) {
-  router.post(path, protect, analyzeLimiter, catchAsync(async (req, res) => {
+  const limiter = INTERACTIVE_ROUTES.has(path) ? interactiveLimiter : analyzeLimiter;
+  router.post(path, protect, limiter, catchAsync(async (req, res) => {
     const body = bodyOf(req);
     // Every analysis op accepts `parameterValues` (V2-F4).
     const payload = withParameterValues(build(body), optionalParameterValues(body));

@@ -64,7 +64,7 @@ For installing and running the backend, see [README.md](README.md). Variables ar
 │  Middleware (Cross-cutting concerns)                     │
 │    ├─ errorHandler (Global error catching)              │
 │    ├─ auth.js (protect, getUser), ensureUser.js          │
-│    ├─ rateLimit.js (extract 300/min, analyze 30/min)     │
+│    ├─ rateLimit.js (extract 300/min, analyze 30, live 120)│
 │    └─ Other middleware                                   │
 │                                                            │
 └──────────────────────────────────────────────────────────┘
@@ -280,10 +280,11 @@ POST   /api/circuit/simulate      (protected, 30 req/min*)   { code, circuit, sh
 POST   /api/circuit/statevector   (protected, 30 req/min*)   { code, circuit, parameterValues? }
 POST   /api/circuit/noise         (protected, 30 req/min*)   { code, circuit, model, p, shots = 1000, seed?, parameterValues? }
 POST   /api/circuit/optimize      (protected, 30 req/min*)   { code, circuit, level = 2, parameterValues? }
-POST   /api/circuit/inspect       (protected, 30 req/min*)   { code, circuit, parameterValues? }   (V2-F1, State Inspector)
-POST   /api/circuit/observable    (protected, 30 req/min*)   { code, circuit, observable, parameterValues? }   (V2-F4, ⟨O⟩)
+POST   /api/circuit/inspect       (protected, 120 req/min**)   { code, circuit, parameterValues? }   (V2-F1, State Inspector)
+POST   /api/circuit/observable    (protected, 120 req/min**)   { code, circuit, observable, parameterValues? }   (V2-F4, ⟨O⟩)
 POST   /api/circuit/sweep         (protected, 30 req/min*)   { code, circuit, observable, parameter, start, stop, points, parameterValues? }   (V2-F4)
-* the seven analysis routes share one bucket
+* simulate, statevector, noise, optimize and sweep share one bucket (on-demand runs)
+** inspect and observable share their own "interactive" bucket: the extension re-runs them by itself while a slider moves
 ```
 
 **Flow** (every route: `protect` → limiter → handler):
@@ -445,7 +446,7 @@ Cost of this feature (1 CPU, old and new image side by side, p50 of 20 sequentia
   - Limits: ≤ 1,000 characters, ≤ 64 terms. Complex coefficients (`-1j*ZZ`) are rejected. Every problem is a `400 VALIDATION_ERROR` with a precise message, e.g. *Label 'ZZZ' has 3 letters but the circuit has 2 qubits…*, *Qubit index 5 in 'Z5' is out of range…*, *This mixes dense labels (like ZZ) with per-qubit factors (like Z0). Use one form.*
 - **Final measurements** (and trailing barriers) are removed automatically. A measurement is final when nothing but a barrier or another final measurement follows it on its qubit (Qiskit's `remove_final_measurements` rule). A measurement, reset or control-flow block that is not final → **`422 VALIDATION_ERROR`** "Observable needs a circuit without mid-circuit measurement (line N)" (the only `VALIDATION_ERROR` that is a 422: the runner's `STATUS_BY_CODE` says 400, and `SandboxError(status=422)` overrides it).
 - **Result**: `expectation` is the real part rounded to 6 decimals; `imag` appears only if |Im| > 1e-9 (never for real coefficients: the operator is Hermitian). `terms` counts the terms as typed.
-- **Limits**: ≤ **16 qubits**, or the runner's `MAX_SV_QUBITS` if lower (it is 16 by default, the same cap as `/statevector`), else `422 LIMIT_EXCEEDED`; 0 qubits → `400`. Same analysis job, timeout (`ANALYZE_TIMEOUT`) and rate-limit bucket as the other analysis routes.
+- **Limits**: ≤ **16 qubits**, or the runner's `MAX_SV_QUBITS` if lower (it is 16 by default, the same cap as `/statevector`), else `422 LIMIT_EXCEEDED`; 0 qubits → `400`. Same analysis job and timeout (`ANALYZE_TIMEOUT`) as the other analysis routes; `/observable` is in the 120/min interactive bucket with `/inspect`, `/sweep` in the 30/min one.
 - **Sweep**: `points` 2–**50**, `start` ≠ `stop` (descending is fine), all finite; both ends are included exactly. `parameter` must be one of the circuit's (`400 VALIDATION_ERROR` naming the real ones); every *other* parameter must be in `parameterValues` (a value for the swept one is ignored), else `UNBOUND_PARAMETERS` naming the missing. The observable and the stripped, partly bound circuit are built **once**; each point binds one number (`assign_parameters`) and evolves the statevector. **No transpile per point.**
 - **Cost** (this machine, 1 CPU container): 10 qubits, 100 gates, 50 points ≈ **0.2 s** (194–204 ms over HTTP); one ⟨O⟩ on that circuit ≈ 6 ms in the job; 16 qubits × 50 points ≈ 6.7 s (inside the 20 s `ANALYZE_TIMEOUT`). `/extract` is unchanged (Bell 13.3 → 13.5 ms, 200 gates 34.6 → 34.3 ms, old and new image side by side). The forkserver also preloads `binding`.
 
@@ -812,7 +813,7 @@ Calls to qiskit-runner go through `callRunner()` (`src/services/qiskitRunner.js`
 
 ### Rate Limiting
 
-`src/middleware/rateLimit.js`, `express-rate-limit` 7.5.0, in memory (single instance): `/extract` 300 requests/min; `/simulate`, `/statevector`, `/noise`, `/optimize`, `/inspect`, `/observable`, `/sweep` share 30 requests/min. Keyed by Keycloak `sub`, falling back to the client IP. Over the limit: `429 RATE_LIMITED` with `Retry-After`.
+`src/middleware/rateLimit.js`, `express-rate-limit` 7.5.0, in memory (single instance): `/extract` 300 requests/min; `/simulate`, `/statevector`, `/noise`, `/optimize` and `/sweep` share 30 requests/min (on-demand runs); `/inspect` and `/observable` share their own bucket of 120 requests/min (V2-F4: the extension re-runs them 300 ms after the last slider move, and sends them only while their view is visible). Keyed by Keycloak `sub`, falling back to the client IP. Over the limit: `429 RATE_LIMITED` with `Retry-After`.
 
 ---
 
