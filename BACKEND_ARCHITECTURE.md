@@ -283,7 +283,8 @@ POST   /api/circuit/optimize      (protected, 30 req/min*)   { code, circuit, le
 POST   /api/circuit/inspect       (protected, 120 req/min**)   { code, circuit, parameterValues? }   (V2-F1, State Inspector)
 POST   /api/circuit/observable    (protected, 120 req/min**)   { code, circuit, observable, parameterValues? }   (V2-F4, ⟨O⟩)
 POST   /api/circuit/sweep         (protected, 30 req/min*)   { code, circuit, observable, parameter, start, stop, points, parameterValues? }   (V2-F4)
-* simulate, statevector, noise, optimize and sweep share one bucket (on-demand runs)
+POST   /api/circuit/equivalence   (protected, 30 req/min*)   { code, circuitA, circuitB, parameterValues? }   (V2-F6, do two circuits do the same thing?)
+* simulate, statevector, noise, optimize, sweep and equivalence share one bucket (on-demand runs)
 ** inspect and observable share their own "interactive" bucket: the extension re-runs them by itself while a slider moves
 ```
 
@@ -300,7 +301,8 @@ Validation: code 1–100,000 code points, circuit ^[A-Za-z_][A-Za-z0-9_]*$,
             shots 1–100,000, p 0–0.5, level 0–3, model ∈ 5 models, seed safe integer,
             parameterValues (every analysis route): object of ≤ 1,000 { name (1–200 code points): finite number },
             observable: non-empty string, ≤ 1,000 code points (the runner owns the syntax rules),
-            sweep: parameter (1–200 code points), start/stop finite and different, points integer 2–50
+            sweep: parameter (1–200 code points), start/stop finite and different, points integer 2–50,
+            equivalence: circuitA and circuitB, both Python variable names (the same name twice is fine; `circuit` is not read)
             → 400 VALIDATION_ERROR / 413 PAYLOAD_TOO_LARGE
     ↓
 callRunner(path, payload, { timeoutMs, res })
@@ -321,17 +323,18 @@ callRunner(path, payload, { timeoutMs, res })
 
 | Module | Role |
 |--------|------|
-| `app.py` | Flask app served by gunicorn (`gthread`): `/health`, `/extract`, `/simulate`, `/statevector`, `/noise`, `/optimize`, `/inspect`, `/observable`, `/sweep`. Validates requests, runs each one as a job in the warm pool with a timeout (`EXEC_TIMEOUT` 5 s for extract, `ANALYZE_TIMEOUT` 20 s for analysis), and maps the outcome to an HTTP status and error code |
+| `app.py` | Flask app served by gunicorn (`gthread`): `/health`, `/extract`, `/simulate`, `/statevector`, `/noise`, `/optimize`, `/inspect`, `/observable`, `/sweep`, `/equivalence`. Validates requests, runs each one as a job in the warm pool with a timeout (`EXEC_TIMEOUT` 5 s for extract, `ANALYZE_TIMEOUT` 20 s for analysis), and maps the outcome to an HTTP status and error code |
 | `pool.py` | The warm pool (execution model below): forkserver with Qiskit preloaded, one fresh process per job, job slots (`MAX_CONCURRENT_JOBS`), timeout and process-group kill, self-healing, `/health` pool info |
 | `job.py` | Runs inside each job process: own session, stripped environment, not dumpable, fd-level output isolation, then the extractor or analyzer; sends one JSON result frame back through a pipe |
 | `sandbox.py` | Imported inside the job process: executes the user code in a fresh namespace, keeps user output away from the result channel at fd level, turns failures into error codes (with the line of a runtime error, and a plain-English message for compose/append width mistakes), finds circuits and computes stats. For `/extract` it also records the source line of every instruction, including those inside control-flow blocks (`lines`, `bodyLines`, below) |
 | `circuit_extractor.py` | `/extract`: `name, qasm, textDraw, num_qubits, num_gates, framework, depth, tCount, twoQubitGates, numClbits, unusedQubits, hasMeasurements, ops, lines, drawingMap, creationLine, diagnostics, parameters` per circuit, in definition order |
 | `diagnostics.py` | `/extract`: the quantum lint rules (registry; `diagnostics` below) |
 | `drawing_map.py` | `/extract`: `textDraw` plus `drawingMap`, the characters of the drawing each instruction occupies (below) |
-| `circuit_analyzer.py` | Simulate (AerSimulator; `measure_all` on a copy if the circuit has no measurements), statevector (final measurements removed, ≤ 64 terms), noise (5 Aer noise models on the circuit transpiled to `rz, sx, x, cx` at level 0; Hellinger fidelity), optimize (preset pass manager, level 0 vs requested level), inspect (`inspector.py`; the user code runs with line tracking on, for each step's `line`), observable and sweep (`observable.py`). It binds `parameterValues` for the ops that do not bind themselves (below) |
+| `circuit_analyzer.py` | Simulate (AerSimulator; `measure_all` on a copy if the circuit has no measurements), statevector (final measurements removed, ≤ 64 terms), noise (5 Aer noise models on the circuit transpiled to `rz, sx, x, cx` at level 0; Hellinger fidelity), optimize (preset pass manager, level 0 vs requested level, plus the `selfCheck` of `equivalence.py`), inspect (`inspector.py`; the user code runs with line tracking on, for each step's `line`), observable and sweep (`observable.py`), equivalence (`equivalence.py`). It binds `parameterValues` for the ops that do not bind themselves (below) |
 | `inspector.py` | `/inspect`: the step-through State Inspector (below): the state after every instruction of one circuit, with top amplitudes and per-qubit Bloch vectors |
 | `binding.py` | The one parameter binder every analysis op uses, and the `parameters` list of `/extract` (Parameters, below) |
 | `observable.py` | `/observable` and `/sweep`: the observable parser (two syntaxes), final-measurement stripping, exact ⟨O⟩ (below) |
+| `equivalence.py` | `/equivalence` and the Optimize `selfCheck`: the reusable `compare_circuits` API (Equivalence, below) |
 
 Limits (set in `docker-compose.yml`): `MAX_SIM_QUBITS` 20, `MAX_SV_QUBITS` 16, `MAX_CONCURRENT_JOBS` 4, `cpus` 1.0, memory 1 GB, `pids` 256 (processes + threads). Raising a qubit cap roughly doubles the memory needed per extra qubit. The runner is published on `127.0.0.1:5001` only. Image `python:3.12.16-slim` with pinned `qiskit==2.6.2`, `qiskit-aer==0.18.2`, `flask==3.1.3`, `gunicorn==26.2.0`.
 
@@ -451,6 +454,35 @@ Cost of this feature (1 CPU, old and new image side by side, p50 of 20 sequentia
 - **Cost** (this machine, 1 CPU container): 10 qubits, 100 gates, 50 points ≈ **0.2 s** (194–204 ms over HTTP); one ⟨O⟩ on that circuit ≈ 6 ms in the job; 16 qubits × 50 points ≈ 6.7 s (inside the 20 s `ANALYZE_TIMEOUT`). `/extract` is unchanged (Bell 13.3 → 13.5 ms, 200 gates 34.6 → 34.3 ms, old and new image side by side). The forkserver also preloads `binding`.
 
 **Tests**: `qiskit-runner/test_parameters.py` (140 checks): `parameters` in `/extract` (names, order, `ParameterVector`), binding on every op, `UNBOUND_PARAMETERS` naming only the missing, both syntaxes and every error, qubit order (`ZI` vs `Z1`), measurement stripping and the mid-circuit error, sweep shape and limits, the HTTP layer through Flask's test client and the real pool, and ⟨O⟩ (both syntaxes) and sweeps on 60 random 1–6-qubit circuits against `Statevector.expectation_value` **and** the dense matrix ⟨ψ|O|ψ⟩. It runs like the other two (CONTRIBUTING.md).
+
+#### Equivalence and the Optimize self-check (`/equivalence`, V2-F6)
+
+`equivalence.py` answers "do these two circuits do the same thing?". It is a small reusable API on purpose: `/equivalence`, the Optimize `selfCheck` and (V2-F7) the Chat agent's `check_equivalence` tool all call the same functions.
+
+```python
+compare_circuits(qc_a, qc_b, *, layout_aware=True, pad_idle=False, measured=None,
+                 max_qubits=10, budget_s=10.0) -> {
+    equivalent, processFidelity, numQubits: [a, b], measurementsIgnored, globalPhaseDiff?, reason? }
+prepare_for_comparison(qc, lines=None) -> (stripped_circuit, number_removed)
+check_optimized(original, optimized, limits=None) -> { status, processFidelity?, reason? }   # never raises
+op_equivalence([qc_a, qc_b], params, limits)                                                  # the /equivalence job
+```
+
+**`POST /equivalence { code, circuitA, circuitB, parameterValues? }`** → `result: { equivalent, processFidelity, numQubits: [a, b], measurementsIgnored, globalPhaseDiff?, reason? }`, and `circuitA`/`circuitB` echoed at the top level (instead of `circuit`). Both circuits come from the **same run** of the user's code. `circuitA == circuitB` is fine (trivially equivalent).
+
+- **Exact and ideal**: both circuits become unitary matrices. `equivalent` is `Operator.equiv` (equal up to a global phase); `processFidelity` is `|tr(U†V)|² / d²` (Qiskit's `process_fidelity` for two unitaries, checked against it on random circuits): 1.0 when equivalent, 0.0 for `x` against `z`, and a value like 0.73 when they differ. `globalPhaseDiff` (radians, B = e^{iφ}·A) appears only when equivalent and non-zero (`rz(θ)` against `p(θ)` gives θ/2).
+- **Stripping** (`prepare_for_comparison`): all **barriers**, **final measurements** and **trailing resets** are removed (`measurementsIgnored` says if any measurement or reset was). A measurement or reset that is followed by anything on its qubit, or any **control flow**, → `422 VALIDATION_ERROR` "Compare needs circuits without mid-circuit measurement (line N)" (a 422 through `SandboxError(status=422)`, like `/observable`; the line comes from the source-line tracking, which `/equivalence` turns on).
+- **Qubit counts**: different counts are a **result**, not an error: `equivalent: false`, `processFidelity: null`, `reason: "A has 3 qubits, B has 2 qubits"`.
+- **Limits**: ≤ **10 qubits** (or `MAX_SV_QUBITS` if lower) → `422 LIMIT_EXCEEDED` "Compare is limited to 10 qubits (circuit A has 11)". The work grows as gates × 4ⁿ, so a **cost estimate** (`estimate_seconds`, calibrated at the container's 1 CPU: about 6 ms per gate at 10 qubits, 0.6 ms at 8) refuses jobs over `COMPARE_BUDGET_S` (10 s) with `LIMIT_EXCEEDED` "too large to compare quickly" instead of a misleading 20 s `EXECUTION_TIMEOUT` (roughly 1,500 gates after translation at 10 qubits; far more below).
+- **Parameters**: both circuits are bound from the same `parameterValues` (`binding.bind_parameters_many`: the same name gets the same value). Values missing for either circuit → **one** `422 UNBOUND_PARAMETERS` listing the missing names of both.
+- **Speed**: the matrix comes from Aer's unitary simulator with gate fusion (2–4× faster than `Operator(circuit)`, which needs ~10 ms per gate at 10 qubits), falling back to `Operator` if Aer rejects the circuit. A typical 10-qubit pair (about 150 and 200 gates) takes ≈ 1.7 s over a 1-CPU container, 290 + 390 gates ≈ 3.5 s.
+- **Rate limit**: the shared 30/min analysis bucket (it only runs on Check), timeouts and error envelope as for the other analysis routes.
+
+**Layout** (`layout_aware=True`, the default). A transpiled circuit carries `circuit.layout`: where each virtual qubit was placed, plus the permutation that routing SWAPs leave behind. Its raw matrix is *not* the program's, so the naive `Operator(transpiled)` is wrong for any routed circuit. `compare_circuits` applies the layout exactly the way `Operator.from_circuit` does (the Aer matrix goes through the same initial and final permutations); `test_equivalence.py` checks it against `Operator.from_circuit` on 60 routed circuits (0 mismatches) and shows the naive `Operator(transpiled)` is wrong for 49 of them. `pad_idle=True` (the self-check) handles a transpiled circuit with **more** qubits than the program (a bigger device: the transpiler appends ancillas): the program is padded with idle qubits before comparing. Tested for 3 qubits onto a 5-qubit line. This is what V2-F5 (device routing) relies on.
+
+**The Optimize self-check.** `/optimize` results gain `selfCheck: { status: "preserved" | "changed" | "skipped", processFidelity?, reason? }` (additive; `processFidelity` only with `changed`). `check_optimized` compares the circuit **as written** (bound by `parameterValues`) with the optimized `after`, layout-aware, ignoring global phase. It **never fails the request**: whatever stops it becomes `skipped` with a short `reason`: "more than 10 qubits", "mid-circuit measurement", "the circuit has unbound parameters" (no values were sent), "circuit too large to check quickly. Use the Compare card instead" (estimated work over `SELF_CHECK_BUDGET_S`, 1.5 s: about 250 gates in total at 10 qubits, so most 10-qubit circuits skip and the rest are checked in about a second), "Qiskit cannot build this circuit's unitary". A circuit that **measures** is judged by its *measurement statistics*, not its unitary: levels 2 and 3 legitimately remove diagonal gates (`rz`, `z`, `cz`…) right before a final measurement, which changes the unitary but not a single outcome probability. The check is exactly "V·U† keeps every outcome subspace of the measured qubits" (block-diagonal), so a real change on a measured qubit is still caught, and gates on an unmeasured qubit are not behaviour. `changed` would mean a Qiskit bug or a binding problem; the webview shows it plainly. **Cost**: on top of an `/optimize` that itself takes ~0.2 s at 10 qubits, the check adds at most about 1.5 s (it is skipped above that estimate, so Optimize stays quick), and little below 8 qubits.
+
+**Tests**: `qiskit-runner/test_equivalence.py` (74 checks): the spec's pairs (`h·h` vs empty, `cx` vs `h·cz·h`, `x` vs `z`, `rz` vs `p` with its phase), different qubit counts, measurement/barrier/reset stripping, the mid-circuit errors with their lines, parameters bound in both circuits, 11 qubits and the work limit, 40 random pairs against Qiskit's `process_fidelity`, the Aer matrix against `Operator`, the self-check on Optimize levels 0–3 for random circuits (always `preserved`), the diagonal-before-measure case, routed circuits with a non-trivial layout (preserved by the layout-aware check, **not** by the naive `Operator(transpiled)`), padding onto a bigger device, and the HTTP layer. It runs like the other runner suites (CONTRIBUTING.md). The Node routes are covered in `test/circuit-routes.test.js`.
 
 #### State Inspector (`/inspect`, V2-F1)
 
@@ -813,7 +845,7 @@ Calls to qiskit-runner go through `callRunner()` (`src/services/qiskitRunner.js`
 
 ### Rate Limiting
 
-`src/middleware/rateLimit.js`, `express-rate-limit` 7.5.0, in memory (single instance): `/extract` 300 requests/min; `/simulate`, `/statevector`, `/noise`, `/optimize` and `/sweep` share 30 requests/min (on-demand runs); `/inspect` and `/observable` share their own bucket of 120 requests/min (V2-F4: the extension re-runs them 300 ms after the last slider move, and sends them only while their view is visible). Keyed by Keycloak `sub`, falling back to the client IP. Over the limit: `429 RATE_LIMITED` with `Retry-After`.
+`src/middleware/rateLimit.js`, `express-rate-limit` 7.5.0, in memory (single instance): `/extract` 300 requests/min; `/simulate`, `/statevector`, `/noise`, `/optimize`, `/sweep` and `/equivalence` share 30 requests/min (on-demand runs); `/inspect` and `/observable` share their own bucket of 120 requests/min (V2-F4: the extension re-runs them 300 ms after the last slider move, and sends them only while their view is visible). Keyed by Keycloak `sub`, falling back to the client IP. Over the limit: `429 RATE_LIMITED` with `Retry-After`.
 
 ---
 

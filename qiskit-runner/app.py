@@ -15,6 +15,7 @@ HTTP endpoints that the Quantum Studio backend proxies to (spec §12):
     POST /inspect       { code, circuit, parameterValues? }   (V2 spec §4, inspector.py)
     POST /observable    { code, circuit, observable, parameterValues? }   (V2 spec §7, observable.py)
     POST /sweep         { code, circuit, observable, parameter, start, stop, points, parameterValues? }
+    POST /equivalence   { code, circuitA, circuitB, parameterValues? }   (V2 spec §9, equivalence.py)
         Success: { success: true, circuit, result, meta: { elapsedMs, qiskit, aer } }
         Failure: { success: false, error, code }        (see circuit_analyzer.py)
 
@@ -223,10 +224,10 @@ def _require_code(body: dict) -> str:
     return code
 
 
-def _require_circuit(body: dict) -> str:
-    name = body.get("circuit")
+def _require_circuit(body: dict, field: str = "circuit") -> str:
+    name = body.get(field)
     if not isinstance(name, str) or not CIRCUIT_NAME_RE.fullmatch(name):
-        raise ValidationError("`circuit` is required and must be a Python variable name.")
+        raise ValidationError(f"`{field}` is required and must be a Python variable name.")
     return name
 
 
@@ -307,6 +308,10 @@ def _parameter_values(body):
     return {"parameterValues": {name: float(value) for name, value in values.items()}}
 
 
+def _params_equivalence(body):
+    return {}
+
+
 def _params_inspect(body):
     return {}
 
@@ -348,6 +353,7 @@ PARAM_PARSERS = {
     "inspect": _params_inspect,
     "observable": _params_observable,
     "sweep": _params_sweep,
+    "equivalence": _params_equivalence,
 }
 
 
@@ -399,7 +405,9 @@ def _analysis_route(op: str):
     try:
         body = _require_body()
         code = _require_code(body)
-        circuit = _require_circuit(body)
+        # /equivalence names two circuits (circuitA, circuitB); every other op one
+        names = ({"circuitA": _require_circuit(body, "circuitA"), "circuitB": _require_circuit(body, "circuitB")}
+                 if op == "equivalence" else {"circuit": _require_circuit(body)})
         params = {**PARAM_PARSERS[op](body), **_parameter_values(body)}
     except ValidationError as exc:
         return jsonify({"success": False, "error": exc.message, "code": exc.code}), \
@@ -408,7 +416,7 @@ def _analysis_route(op: str):
     payload = {
         "op": op,
         "code": code,
-        "circuit": circuit,
+        **names,
         "params": params,
         "limits": {"maxSimQubits": MAX_SIM_QUBITS, "maxSvQubits": MAX_SV_QUBITS},
     }
@@ -423,7 +431,7 @@ def _analysis_route(op: str):
 
     return jsonify({
         "success": True,
-        "circuit": circuit,
+        **names,
         "result": out.get("result"),
         "meta": {"elapsedMs": elapsed_ms, "qiskit": QISKIT_VERSION, "aer": AER_VERSION},
     })
@@ -465,6 +473,12 @@ def observable():
 def sweep():
     """⟨O⟩ against one parameter (V2 spec §7)."""
     return _analysis_route("sweep")
+
+
+@app.route("/equivalence", methods=["POST"])
+def equivalence():
+    """Do two circuits do the same thing? Exact, up to global phase, ≤ 10 qubits (V2 spec §9)."""
+    return _analysis_route("equivalence")
 
 
 # ── Development server ────────────────────────────────────────────────────────

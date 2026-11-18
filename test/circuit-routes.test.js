@@ -1,5 +1,5 @@
-// /api/circuit analysis routes (V2-F4): `parameterValues` on every op, /observable and /sweep validation and
-// payloads, and the runner's UNBOUND_PARAMETERS body passing through. Run with `npm test` (Node 20+).
+// /api/circuit analysis routes (V2-F4, V2-F6): `parameterValues` on every op, /observable, /sweep and /equivalence
+// validation and payloads, and the runner's UNBOUND_PARAMETERS body passing through. Run with `npm test` (Node 20+).
 //
 // The real router, rate limiter, runner client and error handler run; `protect` (Keycloak) is replaced by a
 // pass-through, and the qiskit-runner by a small local HTTP server that records what it receives.
@@ -77,6 +77,7 @@ test('every analysis route forwards parameterValues to the runner', async () => 
   const cases = [
     ['/simulate', { shots: 10 }], ['/statevector', {}], ['/noise', { model: 'readout', p: 0.1 }],
     ['/optimize', {}], ['/inspect', {}], ['/observable', { observable: 'Z0' }],
+    ['/equivalence', { circuitA: 'a', circuitB: 'b' }],
     ['/sweep', { observable: 'Z0', parameter: 'θ', start: 0, stop: 1, points: 3 }],
   ];
   for (const [route, extra] of cases) {
@@ -171,4 +172,53 @@ test('rate limits: /inspect and /observable have their own 120/min bucket; the o
   // Buckets are per user: another client is unaffected.
   assert.equal((await post('/observable', obs, '10.9.9.10')).status, 200);
   assert.equal((await post('/simulate', body, '10.9.9.10')).status, 200);
+});
+
+test('/equivalence sends exactly the validated fields (circuitA, circuitB, parameterValues) to the runner', async () => {
+  await post('/equivalence', { code: CODE, circuitA: 'a', circuitB: 'b', circuit: 'ignored', extra: 1, parameterValues: { t: 0.5 } });
+  assert.equal(received[0].path, '/equivalence');
+  assert.deepEqual(received[0].body, { code: CODE, circuitA: 'a', circuitB: 'b', parameterValues: { t: 0.5 } });
+  await post('/equivalence', { code: CODE, circuitA: 'a', circuitB: 'a' });
+  assert.deepEqual(received[0].body, { code: CODE, circuitA: 'a', circuitB: 'a' }, 'the same circuit twice is allowed');
+});
+
+test('/equivalence validation: bad bodies are 400 VALIDATION_ERROR and never reach the runner', async () => {
+  const ok = { code: CODE, circuitA: 'a', circuitB: 'b' };
+  const cases = [
+    { ...ok, circuitA: undefined }, { ...ok, circuitB: undefined }, { ...ok, circuitA: 'a b' }, { ...ok, circuitB: '1x' },
+    { ...ok, circuitA: 5 }, { ...ok, circuitB: '' }, { code: CODE, circuit: 'a' }, { ...ok, code: '' },
+    { ...ok, parameterValues: { t: 'x' } }, { ...ok, parameterValues: [1] },
+  ];
+  for (const body of cases) {
+    const r = await post('/equivalence', body);
+    assert.equal(r.status, 400, JSON.stringify(body).slice(0, 90));
+    assert.equal(r.body.code, 'VALIDATION_ERROR');
+    assert.equal(received.length, 0, 'the runner was not called');
+  }
+});
+
+test('the runner\'s /equivalence result and errors (LIMIT_EXCEEDED, mid-circuit 422) pass through', async () => {
+  const result = { equivalent: true, processFidelity: 1, numQubits: [2, 2], measurementsIgnored: false };
+  runnerReply = { status: 200, body: { success: true, circuitA: 'a', circuitB: 'b', result, meta: {} } };
+  let r = await post('/equivalence', { code: CODE, circuitA: 'a', circuitB: 'b' });
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.body.result, result);
+  assert.equal(r.body.circuitA, 'a');
+  runnerReply = { status: 422, body: { success: false, code: 'LIMIT_EXCEEDED', error: 'Compare is limited to 10 qubits (circuit A has 11).' } };
+  r = await post('/equivalence', { code: CODE, circuitA: 'a', circuitB: 'b' });
+  assert.equal(r.status, 422);
+  assert.equal(r.body.code, 'LIMIT_EXCEEDED');
+  runnerReply = { status: 422, body: { success: false, code: 'UNBOUND_PARAMETERS', error: 'This circuit has unbound parameters: t, u', parameters: ['t', 'u'] } };
+  r = await post('/equivalence', { code: CODE, circuitA: 'a', circuitB: 'b' });
+  assert.deepEqual(r.body.parameters, ['t', 'u']);
+  runnerReply = { status: 200, body: { success: true, circuit: 'qc', result: {}, meta: {} } };
+});
+
+test('rate limits: /equivalence is in the shared 30/min analysis bucket, not the interactive one', async () => {
+  const ip = '10.8.8.8';
+  const body = { code: CODE, circuitA: 'a', circuitB: 'b' };
+  for (let i = 0; i < 30; i++) assert.equal((await post('/equivalence', body, ip)).status, 200);
+  assert.equal((await post('/equivalence', body, ip)).status, 429, 'the 31st on-demand request');
+  assert.equal((await post('/optimize', { code: CODE, circuit: 'qc' }, ip)).status, 429, 'shared with /optimize');
+  assert.equal((await post('/observable', { code: CODE, circuit: 'qc', observable: 'Z0' }, ip)).status, 200, 'the interactive bucket is untouched');
 });
