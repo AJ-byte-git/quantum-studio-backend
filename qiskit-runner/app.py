@@ -57,6 +57,7 @@ from importlib.metadata import version as pkg_version
 
 from flask import Flask, jsonify, request
 
+from device_catalog import DEVICE_NAMES, MAX_DEVICE_SHOTS, is_device_name
 from pool import RunnerBusy, WarmPool
 
 app = Flask(__name__)
@@ -71,6 +72,7 @@ ANALYZE_TIMEOUT = int(os.environ.get("ANALYZE_TIMEOUT", "20"))  # analysis, seco
 MAX_SIM_QUBITS = int(os.environ.get("MAX_SIM_QUBITS", "20"))
 MAX_SV_QUBITS = int(os.environ.get("MAX_SV_QUBITS", "16"))
 MAX_CONCURRENT_JOBS = max(1, int(os.environ.get("MAX_CONCURRENT_JOBS", "4")))
+MAX_DEVICE_JOBS = max(1, int(os.environ.get("MAX_DEVICE_JOBS", str(MAX_CONCURRENT_JOBS))))   # V2-F5: at most this many device jobs at once (a subset of MAX_CONCURRENT_JOBS)
 SLOT_WAIT_S = 2   # V2 spec §12 GA-1: wait up to 2s for a job slot, then 503 RUNNER_BUSY
 
 MAX_CODE_CHARS = 100_000
@@ -82,12 +84,14 @@ MAX_OBSERVABLE_CHARS = 1000      # /observable and /sweep `observable` (V2-F4; o
 MIN_SWEEP_POINTS = 2
 MAX_SWEEP_POINTS = 50
 NOISE_MODELS = ("depolarizing", "bit_flip", "phase_flip", "thermal_relaxation", "readout")
+DEVICE_NOISE_MODEL = "device"   # V2-F5: the chip's measured errors; needs a device target
 CIRCUIT_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 # Read from package metadata: the Flask process never imports Qiskit itself
 # (only the forkserver and the job processes do).
 QISKIT_VERSION = pkg_version("qiskit")
 AER_VERSION = pkg_version("qiskit-aer")
+IBM_RUNTIME_VERSION = pkg_version("qiskit-ibm-runtime")   # V2-F5: only its fake devices are used (no account, no network)
 
 STATUS_BY_CODE = {
     "VALIDATION_ERROR": 400,
@@ -109,7 +113,7 @@ JOB_ENV = {
     "PYTHONUNBUFFERED": "1",
 }
 
-POOL = WarmPool(max_jobs=MAX_CONCURRENT_JOBS, wait_s=SLOT_WAIT_S, env=JOB_ENV)
+POOL = WarmPool(max_jobs=MAX_CONCURRENT_JOBS, wait_s=SLOT_WAIT_S, env=JOB_ENV, max_device_jobs=MAX_DEVICE_JOBS)
 
 # Start the forkserver (imports Qiskit, ~1s) at worker start rather than on the
 # first request. Skipped in job processes that re-import this file as
@@ -120,13 +124,14 @@ if __name__ != "__mp_main__":
 
 # ── Job runner ────────────────────────────────────────────────────────────────
 
-def _run_job(kind: str, payload, timeout: int):
+def _run_job(kind: str, payload, timeout: int, device: bool = False):
     """
     Run one job in the warm pool. Returns ``(http_status, body, elapsed_ms)``.
     The body is the job's JSON, or a ``{ success: false, error, code }`` object
     for timeouts and crashes. Raises ``RunnerBusy`` when no slot frees up.
+    ``device=True`` (V2-F5): the job uses the fake IBM devices, which live in the pool's device lane.
     """
-    out = POOL.run(kind, payload, timeout)
+    out = POOL.run(kind, payload, timeout, device=device)
     if out.timed_out:
         return 422, {
             "success": False,
@@ -265,11 +270,41 @@ def _one_of(body, field, options):
     return v
 
 
+def _target(body):
+    """
+    Optional ``target`` (V2-F5): ``{ "type": "ideal" }`` or absent (today's behaviour) → None;
+    ``{ "type": "device", "name": "<curated device>" }`` → that dict.
+    """
+    target = body.get("target")
+    if target is None:
+        return None
+    if not isinstance(target, dict) or target.get("type") not in ("ideal", "device"):
+        raise ValidationError("`target` must be { \"type\": \"ideal\" } or { \"type\": \"device\", \"name\": ... }.")
+    if target["type"] == "ideal":
+        return None
+    name = target.get("name")
+    if not is_device_name(name):
+        raise ValidationError(f"`target.name` must be one of: {', '.join(DEVICE_NAMES)}.")
+    return {"type": "device", "name": name}
+
+
+def _device_shots(shots: int, target) -> int:
+    """With a device target, shots are capped far below MAX_SHOTS (noisy simulation is slow): LIMIT_EXCEEDED."""
+    if target is not None and shots > MAX_DEVICE_SHOTS:
+        raise ValidationError(
+            f"Device runs are limited to {MAX_DEVICE_SHOTS:,} shots (you asked for {shots:,}). "
+            "Use fewer shots or the Ideal simulator.", "LIMIT_EXCEEDED")
+    return shots
+
+
 def _params_simulate(body):
-    params = {"shots": _int_in_range(body, "shots", 1, MAX_SHOTS, default=1000)}
+    target = _target(body)
+    params = {"shots": _device_shots(_int_in_range(body, "shots", 1, MAX_SHOTS, default=1000), target)}
     seed = _optional_seed(body)
     if seed is not None:
         params["seed"] = seed
+    if target is not None:
+        params["target"] = target
     return params
 
 
@@ -278,19 +313,30 @@ def _params_statevector(body):
 
 
 def _params_noise(body):
+    target = _target(body)
+    model = _one_of(body, "model", NOISE_MODELS + (DEVICE_NOISE_MODEL,))
+    if model == DEVICE_NOISE_MODEL and target is None:
+        raise ValidationError("The device noise model needs a device `target`.")
     params = {
-        "model": _one_of(body, "model", NOISE_MODELS),
-        "p": _number_in_range(body, "p", 0, 0.5),
-        "shots": _int_in_range(body, "shots", 1, MAX_SHOTS, default=1000),
+        "model": model,
+        "shots": _device_shots(_int_in_range(body, "shots", 1, MAX_SHOTS, default=1000), target),
     }
+    if model != DEVICE_NOISE_MODEL:   # the chip's errors are measured: no guessed `p`
+        params["p"] = _number_in_range(body, "p", 0, 0.5)
     seed = _optional_seed(body)
     if seed is not None:
         params["seed"] = seed
+    if target is not None and model == DEVICE_NOISE_MODEL:
+        params["target"] = target
     return params
 
 
 def _params_optimize(body):
-    return {"level": _int_in_range(body, "level", 0, 3, default=2)}
+    params = {"level": _int_in_range(body, "level", 0, 3, default=2)}
+    target = _target(body)
+    if target is not None:
+        params["target"] = target
+    return params
 
 
 def _parameter_values(body):
@@ -379,6 +425,24 @@ def health():
     })
 
 
+_DEVICES = None   # the curated list never changes while the process lives
+
+
+@app.route("/devices", methods=["GET"])
+def devices():
+    """The curated fake IBM devices (V2-F5): name, qubits, native gates, snapshot date. Local data, no network."""
+    global _DEVICES
+    if _DEVICES is None:
+        try:
+            status, body, _elapsed_ms = _run_job("devices", None, ANALYZE_TIMEOUT, device=True)   # starts the device lane
+        except RunnerBusy:
+            return _busy_response()
+        if status != 200:
+            return jsonify(body), status
+        _DEVICES = body.get("result")
+    return jsonify({"success": True, "devices": _DEVICES, "meta": {"qiskit": QISKIT_VERSION, "ibmRuntime": IBM_RUNTIME_VERSION}})
+
+
 @app.route("/extract", methods=["POST"])
 def extract():
     """
@@ -422,7 +486,7 @@ def _analysis_route(op: str):
     }
 
     try:
-        status, out, elapsed_ms = _run_job("analyze", payload, ANALYZE_TIMEOUT)
+        status, out, elapsed_ms = _run_job("analyze", payload, ANALYZE_TIMEOUT, device="target" in params)
     except RunnerBusy:
         return _busy_response()
 

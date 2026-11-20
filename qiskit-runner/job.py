@@ -43,15 +43,20 @@ def send_frame(fd: int, obj) -> None:
 
 
 def probe(result_conn, stderr_conn, modules):
-    """Report which of *modules* this process inherited from the forkserver."""
-    send_frame(result_conn.fileno(), {"preloaded": [m for m in modules if m in sys.modules]})
+    """Report which of *modules* this process inherited from the forkserver (and how many devices it loaded)."""
+    devices = sys.modules.get("devices")
+    send_frame(result_conn.fileno(), {
+        "preloaded": [m for m in modules if m in sys.modules],
+        "devices": len(getattr(devices, "_backends", {})),   # V2-F5: backends the forkserver loaded
+    })
     os._exit(0)
 
 
 def run(result_conn, stderr_conn, kind: str, payload, env: dict):
     """
     Run one job: ``kind`` is ``"extract"`` (payload: the source string) or
-    ``"analyze"`` (payload: the request dict that circuit_analyzer expects).
+    ``"analyze"`` (payload: the request dict that circuit_analyzer expects) or
+    ``"devices"`` (no payload: the curated fake devices, V2-F5).
     """
     try:
         # 1. Own session and process group: a timeout in the parent kills the
@@ -84,6 +89,13 @@ def run(result_conn, stderr_conn, kind: str, payload, env: dict):
         elif kind == "analyze":
             from circuit_analyzer import run_analysis
             result = run_analysis(payload)
+        elif kind == "devices":
+            try:
+                from devices import list_devices
+                result = {"success": True, "result": list_devices()}
+            except Exception as exc:  # noqa: BLE001 — report it; a missing dependency is not a crash
+                result = {"success": False, "code": "INTERNAL_ERROR",
+                          "error": f"The device list is unavailable: {type(exc).__name__}: {exc}"}
         else:
             result = {"success": False, "code": "INTERNAL_ERROR", "error": f"Unknown job kind '{kind}'."}
 

@@ -3,7 +3,7 @@ import { AppError } from '../middleware/errorHandler.js';
 const QISKIT_RUNNER_URL = process.env.QISKIT_RUNNER_URL || 'http://localhost:5001';
 
 /**
- * POST `payload` to the qiskit-runner and return its parsed JSON.
+ * POST `payload` (or, with `method: 'GET'`, just GET `path`) to the qiskit-runner and return its parsed JSON.
  *
  * The call is aborted when `timeoutMs` passes or when the client disconnects
  * (`res` closes before a response was written), so abandoned requests do not
@@ -23,9 +23,9 @@ const QISKIT_RUNNER_URL = process.env.QISKIT_RUNNER_URL || 'http://localhost:500
  *
  * @param {string} path   runner path, e.g. '/extract'
  * @param {object} payload JSON body
- * @param {{ timeoutMs: number, res?: import('express').Response }} options
+ * @param {{ timeoutMs: number, res?: import('express').Response, method?: 'POST' | 'GET' }} options
  */
-export async function callRunner(path, payload, { timeoutMs, res }) {
+export async function callRunner(path, payload, { timeoutMs, res, method = 'POST' }) {
   const controller = new AbortController();
   let abortReason = null;
 
@@ -50,12 +50,14 @@ export async function callRunner(path, payload, { timeoutMs, res }) {
   try {
     let resp;
     try {
-      resp = await fetch(`${QISKIT_RUNNER_URL}${path}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-        signal: controller.signal,
-      });
+      resp = await fetch(`${QISKIT_RUNNER_URL}${path}`, method === 'GET'
+        ? { method, signal: controller.signal }
+        : {
+          method,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: controller.signal,
+        });
     } catch (err) {
       if (abortReason) throw abortError();
       console.error(`[qiskitRunner] ${path}: cannot reach qiskit-runner:`, err.cause?.code || err.message);
