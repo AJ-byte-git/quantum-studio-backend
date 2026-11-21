@@ -37,6 +37,11 @@ A failure may also carry ``line`` (a runtime error in the user's code, V2-F3),
 ``parameters`` (the unbound names, V2-F1; every op since V2-F4), and
 ``httpStatus`` (an HTTP status override that ``app.py`` consumes, V2-F4).
 
+Target (V2 spec §8, "F5"): ``simulate``, ``noise`` (model ``"device"``) and ``optimize`` take
+``params["target"] = {"type": "device", "name": "<fake IBM device>"}`` (absent or ``{"type":
+"ideal"}``: today's behaviour). The device side lives in ``devices.py``; every ideal field of
+the result stays, and a device result adds ``device``, ``map`` and ``details``.
+
 Parameters (V2-F4): ``analyze()`` binds ``params["parameterValues"]`` through
 ``binding.bind_parameters`` for simulate, statevector and noise (a circuit with
 unbound parameters → 422 UNBOUND_PARAMETERS). ``/optimize`` transpiles the
@@ -54,6 +59,7 @@ import sys
 import numpy as np
 
 from binding import bind_parameters
+from device_catalog import MAX_DEVICE_OPTIMIZE_QUBITS, MAX_DEVICE_PROGRAM_QUBITS
 from sandbox import (
     SandboxError,
     contains_op,
@@ -124,6 +130,40 @@ def _summary(qc) -> dict:
     }
 
 
+def _device_name(params: dict):
+    """The device the request targets, or None for the ideal simulator (app.py validated the shape)."""
+    target = params.get("target")
+    if isinstance(target, dict) and target.get("type") == "device":
+        return target.get("name")
+    return None
+
+
+DEVICE_LEVEL = 1   # optimization level for Simulation and Noise on a device (Optimize: the user's level)
+
+
+def _device_run(run_qc, name: str, shots: int, what: str, seed):
+    """
+    Route *run_qc* onto device *name* and simulate it with the chip's measured noise.
+    Returns ``(device_counts, routed, baseline)``. Raises ``LIMIT_EXCEEDED`` before any
+    simulation if the routed circuit is too wide or the estimate says it would not finish.
+    """
+    import devices
+
+    routed = devices.route(run_qc, name, DEVICE_LEVEL, SEED_TRANSPILER)
+    if devices.has_control_flow(routed.circuit):
+        raise SandboxError("UNSUPPORTED_CIRCUIT",
+                           f"{what} on a device does not support classical control flow yet. Use the Ideal simulator.")
+    active, method = devices.check_cost(routed, name, shots)
+    from qiskit_aer import AerSimulator
+
+    sim = AerSimulator(noise_model=devices.noise_model(name, active), method=method)
+    opts = {"shots": shots}
+    if seed is not None:
+        opts["seed_simulator"] = int(seed)
+    counts = _counts(sim.run(devices.compact(routed, active), **opts).result())
+    return counts, routed, devices.ideal_baseline(run_qc, name, DEVICE_LEVEL, SEED_TRANSPILER)
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Operations
 # ─────────────────────────────────────────────────────────────────────────────
@@ -133,6 +173,12 @@ def op_simulate(qc, params, limits):
     from qiskit_aer import AerSimulator
 
     _check_qubits(qc, limits["maxSimQubits"], "Simulation")
+    device = _device_name(params)
+    if device:
+        import devices
+
+        devices.check_program(qc, device, MAX_DEVICE_PROGRAM_QUBITS, "Simulation")
+        devices.check_shots(int(params.get("shots", 1000)))
     run_qc, added = _with_measurements(qc)
 
     sim = AerSimulator()
@@ -140,12 +186,22 @@ def op_simulate(qc, params, limits):
     opts = _run_options(params)
     result = sim.run(tqc, **opts).result()
 
-    return {
+    out = {
         "shots": opts["shots"],
         "numClbits": int(run_qc.num_clbits),
         "counts": _counts(result),
         "measurementsAdded": added,
     }
+    if device:   # the same circuit on the chip: its counts next to the ideal ones
+        from qiskit.quantum_info import hellinger_fidelity
+
+        import devices
+
+        counts, routed, baseline = _device_run(run_qc, device, opts["shots"], "Simulation", params.get("seed"))
+        out["deviceCounts"] = counts
+        out["hellingerFidelity"] = _r6(hellinger_fidelity(out["counts"], counts))
+        out.update(devices.report(run_qc, routed, baseline, device))
+    return out
 
 
 def op_statevector(qc, params, limits):
@@ -236,6 +292,8 @@ def op_noise(qc, params, limits):
 
     _check_qubits(qc, limits["maxSimQubits"], "Noise simulation")
     model = params["model"]
+    if model == "device":   # the chip's measured errors (V2 spec §8); the other models ignore `target`
+        return _op_noise_device(qc, params)
     p = float(params["p"])
 
     run_qc, added = _with_measurements(qc)
@@ -263,6 +321,38 @@ def op_noise(qc, params, limits):
     }
 
 
+def _op_noise_device(qc, params):
+    """Noise with model ``"device"``: the circuit routed onto the chip, simulated with its measured errors."""
+    from qiskit import transpile
+    from qiskit.quantum_info import hellinger_fidelity
+    from qiskit_aer import AerSimulator
+
+    import devices
+
+    name = _device_name(params)
+    if name is None:
+        raise SandboxError("VALIDATION_ERROR", "The device noise model needs a device target.")
+    devices.check_program(qc, name, MAX_DEVICE_PROGRAM_QUBITS, "Noise simulation")
+    opts = _run_options(params)
+    devices.check_shots(opts["shots"])
+
+    run_qc, added = _with_measurements(qc)
+    ideal = _counts(AerSimulator().run(transpile(run_qc, AerSimulator(), seed_transpiler=SEED_TRANSPILER), **opts).result())
+    noisy, routed, baseline = _device_run(run_qc, name, opts["shots"], "Noise simulation", params.get("seed"))
+
+    out = {
+        "model": "device",
+        "shots": opts["shots"],
+        "ideal": ideal,
+        "noisy": noisy,
+        "hellingerFidelity": _r6(hellinger_fidelity(ideal, noisy)),
+        "measurementsAdded": added,
+        "basisGates": devices.device_info(name)["nativeGates"],
+    }
+    out.update(devices.report(run_qc, routed, baseline, name))
+    return out
+
+
 def op_optimize(qc, params, limits):
     from qiskit.transpiler import generate_preset_pass_manager
 
@@ -272,6 +362,10 @@ def op_optimize(qc, params, limits):
     # the transpiler handles those, and the counts are the "structural" ones.
     if params.get("parameterValues"):
         qc = bind_parameters(qc, params["parameterValues"])
+
+    device = _device_name(params)
+    if device:
+        return _op_optimize_device(qc, params, limits, device, level)
 
     def compile_at(lvl):
         pm = generate_preset_pass_manager(
@@ -294,6 +388,37 @@ def op_optimize(qc, params, limits):
         # V2-F6: the circuit as written (bound) against the optimized one, layout-aware
         "selfCheck": check_optimized(qc, after, limits),
     }
+
+
+def _op_optimize_device(qc, params, limits, name: str, level: int):
+    """
+    Optimize with a device target: real layout and routing onto the chip. ``before`` is the
+    circuit compiled for the chip's gates with every qubit connected to every other; ``after`` is
+    what the chip needs (SWAPs, a deeper circuit). The self-check compares the *active* qubits of
+    the routed circuit (not all 127) with the program, layout-aware.
+    """
+    import devices
+    from equivalence import check_optimized
+
+    devices.check_program(qc, name, MAX_DEVICE_OPTIMIZE_QUBITS, "Optimize")
+    baseline = devices.ideal_baseline(qc, name, level, SEED_TRANSPILER)
+    routed = devices.route(qc, name, level, SEED_TRANSPILER)
+    if devices.has_control_flow(routed.circuit):
+        self_check = {"status": "skipped", "reason": "mid-circuit control flow"}
+    else:
+        try:
+            self_check = check_optimized(qc, devices.compact(routed), limits)
+        except SandboxError:
+            self_check = {"status": "skipped", "reason": "the routed circuit could not be reduced to its active qubits"}
+    out = {
+        "level": level,
+        "basisGates": devices.device_info(name)["nativeGates"],
+        "before": _summary(baseline),
+        "after": _summary(routed.circuit),
+        "selfCheck": self_check,
+    }
+    out.update(devices.report(qc, routed, baseline, name))
+    return out
 
 
 def op_inspect(qc, params, limits):

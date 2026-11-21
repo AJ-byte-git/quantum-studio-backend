@@ -1,7 +1,7 @@
 import express from 'express';
 import { protect } from '../middleware/auth.js';
 import { catchAsync, AppError } from '../middleware/errorHandler.js';
-import { extractLimiter, analyzeLimiter, interactiveLimiter } from '../middleware/rateLimit.js';
+import { extractLimiter, analyzeLimiter, interactiveLimiter, devicesLimiter } from '../middleware/rateLimit.js';
 import { callRunner } from '../services/qiskitRunner.js';
 
 /**
@@ -19,7 +19,11 @@ const MAX_OBSERVABLE_CHARS = 1_000;     // /observable, /sweep `observable` (V2-
 const MIN_SWEEP_POINTS = 2;
 const MAX_SWEEP_POINTS = 50;
 const NOISE_MODELS = ['depolarizing', 'bit_flip', 'phase_flip', 'thermal_relaxation', 'readout'];
+const DEVICE_NOISE_MODEL = 'device';   // V2-F5: the chip's measured errors; needs a device `target`, takes no `p`
+const DEVICE_NAME_RE = /^[A-Za-z0-9_]{1,64}$/;
 const CIRCUIT_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+const DEVICES_CACHE_MS = 60 * 60 * 1000;   // the curated device list never changes while the runner image is the same
 
 const EXTRACT_TIMEOUT_MS = 8_000;   // runner subprocess limit is 5s
 const ANALYZE_TIMEOUT_MS = 25_000;  // runner subprocess limit is 20s
@@ -99,6 +103,26 @@ function optionalSeed(body) {
   return seed;
 }
 
+/**
+ * Optional `target` (V2-F5, simulate / noise / optimize): `{ type: 'ideal' }` or absent → undefined (today's
+ * behaviour); `{ type: 'device', name }` → that object. The runner owns the list of devices and answers an
+ * unknown name with 400 VALIDATION_ERROR; this only checks the shape.
+ */
+function optionalTarget(body) {
+  const { target } = body;
+  if (target === undefined || target === null) return undefined;
+  if (typeof target !== 'object' || Array.isArray(target) || !['ideal', 'device'].includes(target.type)) {
+    throw invalid('`target` must be { "type": "ideal" } or { "type": "device", "name": ... }.');
+  }
+  if (target.type === 'ideal') return undefined;
+  if (typeof target.name !== 'string' || !DEVICE_NAME_RE.test(target.name)) {
+    throw invalid('`target.name` must be the name of a device from GET /api/circuit/devices.');
+  }
+  return { type: 'device', name: target.name };
+}
+
+const withTarget = (payload, target) => (target === undefined ? payload : { ...payload, target });
+
 const withSeed = (payload, seed) => (seed === undefined ? payload : { ...payload, seed });
 
 /**
@@ -166,6 +190,25 @@ router.post('/extract', protect, extractLimiter, catchAsync(async (req, res) => 
 }));
 
 /**
+ * GET /api/circuit/devices — V2 spec §8 (F5): the curated fake IBM devices (name, numQubits, nativeGates,
+ * twoQubitGate, snapshotDate, family). Local data in the runner (no IBM account, no network). Cached here
+ * for an hour (and by the client: `Cache-Control`); the first call starts the runner's device lane (~2 s).
+ */
+let devicesCache = null;     // { at, body }
+let devicesInFlight = null;  // the runner call in progress, shared by concurrent first requests
+
+router.get('/devices', protect, devicesLimiter, catchAsync(async (req, res) => {
+  if (!devicesCache || Date.now() - devicesCache.at > DEVICES_CACHE_MS) {
+    devicesInFlight ??= callRunner('/devices', undefined, { timeoutMs: ANALYZE_TIMEOUT_MS, method: 'GET' })
+      .then((body) => { devicesCache = { at: Date.now(), body }; return body; })
+      .finally(() => { devicesInFlight = null; });
+    await devicesInFlight;
+  }
+  res.set('Cache-Control', `private, max-age=${DEVICES_CACHE_MS / 1000}`);
+  res.json(devicesCache.body);
+}));
+
+/**
  * Analysis routes — spec §12.4–§12.7, plus `/inspect` (V2 spec §4), `/observable`,
  * `/sweep` (V2 spec §7) and `/equivalence` (V2 spec §9). Each
  * `build` validates the body and returns the runner payload with defaults
@@ -174,11 +217,11 @@ router.post('/extract', protect, extractLimiter, catchAsync(async (req, res) => 
  */
 const ANALYSIS_ROUTES = {
   // §12.4 { code, circuit, shots = 1000, seed? }
-  '/simulate': (body) => withSeed({
+  '/simulate': (body) => withTarget(withSeed({
     code: requireCode(body),
     circuit: requireCircuitName(body),
     shots: intInRange(body, 'shots', 1, MAX_SHOTS, 1000),
-  }, optionalSeed(body)),
+  }, optionalSeed(body)), optionalTarget(body)),
 
   // §12.5 { code, circuit }
   '/statevector': (body) => ({
@@ -186,21 +229,28 @@ const ANALYSIS_ROUTES = {
     circuit: requireCircuitName(body),
   }),
 
-  // §12.6 { code, circuit, model, p, shots = 1000, seed? }
-  '/noise': (body) => withSeed({
-    code: requireCode(body),
-    circuit: requireCircuitName(body),
-    model: oneOf(body, 'model', NOISE_MODELS),
-    p: numberInRange(body, 'p', 0, 0.5),
-    shots: intInRange(body, 'shots', 1, MAX_SHOTS, 1000),
-  }, optionalSeed(body)),
+  // §12.6 { code, circuit, model, p, shots = 1000, seed? }; V2-F5: model 'device' (+ `target`, no `p`)
+  '/noise': (body) => {
+    const model = oneOf(body, 'model', [...NOISE_MODELS, DEVICE_NOISE_MODEL]);
+    const target = optionalTarget(body);
+    if (model === DEVICE_NOISE_MODEL && target === undefined) throw invalid('The device noise model needs a device `target`.');
+    const payload = withSeed({
+      code: requireCode(body),
+      circuit: requireCircuitName(body),
+      model,
+      ...(model === DEVICE_NOISE_MODEL ? {} : { p: numberInRange(body, 'p', 0, 0.5) }),
+      shots: intInRange(body, 'shots', 1, MAX_SHOTS, 1000),
+    }, optionalSeed(body));
+    // The other models run as before; only the device model uses the target.
+    return model === DEVICE_NOISE_MODEL ? withTarget(payload, target) : payload;
+  },
 
   // §12.7 { code, circuit, level = 2 }
-  '/optimize': (body) => ({
+  '/optimize': (body) => withTarget({
     code: requireCode(body),
     circuit: requireCircuitName(body),
     level: intInRange(body, 'level', 0, 3, 2),
-  }),
+  }, optionalTarget(body)),
 
   // V2 spec §4.3 (F1, State Inspector) { code, circuit }
   '/inspect': (body) => ({

@@ -41,6 +41,9 @@ export const extractLimiter = rateLimit({ ...common, limit: 300 });
 /** /simulate, /statevector, /noise, /optimize, /sweep and /equivalence: one shared bucket of 30 per minute (run on demand). */
 export const analyzeLimiter = rateLimit({ ...common, limit: 30 });
 
+/** GET /devices (V2-F5): the list is small, static and cached; a light bucket of 60 per minute per user. */
+export const devicesLimiter = rateLimit({ ...common, limit: 60 });
+
 /**
  * /inspect and /observable (V2-F4): their own bucket of 120 per minute per user. The extension re-runs
  * them by itself, 300 ms after the last slider move (Step mode, the Observable value), so a few minutes

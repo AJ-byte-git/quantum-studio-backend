@@ -18,9 +18,20 @@ Execution model
 - If the forkserver dies, ``Process.start()`` starts a new one for the next
   job. Jobs in flight at that moment fail (``Outcome.pool_lost``).
 
+Two lanes (V2-F5)
+-----------------
+The fake IBM devices (``qiskit_ibm_runtime.fake_provider``, ~110 MB once loaded) are **not** in the
+forkserver above: measured, a forkserver that holds them makes every fork ~3.6 ms slower and every
+``/extract`` job ~7 ms slower (13 → 20 ms), because a fork copies the address space. Device jobs use a
+second, **device lane**: its own ``ForkServer`` that preloads the same modules plus ``device_preload``
+(the devices), started on the first device job and kept running. Both lanes share the job slots and
+the timeout rules; the device lane has its own, smaller cap on concurrent jobs (``max_device_jobs``).
+Until a device is used, the runner's idle memory is the lean lane's alone.
+
 Thread safety: ``run()`` is called from gunicorn's request threads.
 """
 
+import io
 import json
 import logging
 import multiprocessing
@@ -31,14 +42,17 @@ import threading
 import time
 from dataclasses import dataclass
 from multiprocessing import connection as mp_connection
+from multiprocessing import context as mp_context
 from multiprocessing import forkserver as mp_forkserver
+from multiprocessing import popen_forkserver, spawn as mp_spawn, util as mp_util
+from multiprocessing import reduction as mp_reduction
 
 import job
 
 log = logging.getLogger("gunicorn.error")
 
 # Imported once by the forkserver and inherited by every job process. Keep
-# this the only list: F5 adds "qiskit_ibm_runtime.fake_provider" here.
+# this the only list.
 # "sandbox", "diagnostics" (V2-F3) and "binding" (V2-F4) are the runner's own modules that every
 # /extract job needs: importing them once here keeps the diagnostics' import
 # cost (~0.5 ms) out of each request. Importing them patches nothing; the line
@@ -54,6 +68,11 @@ PRELOAD_MODULES = (
     "binding",   # V2-F4: /extract lists each circuit's parameters through it
 )
 
+# What the device lane's forkserver preloads (V2-F5): the same, plus `device_preload`, which imports
+# qiskit_ibm_runtime.fake_provider and loads the 5 curated fake devices (~110 MB, shared copy-on-write
+# by the device jobs). It never fails the forkserver: devices.py loads lazily if this could not.
+DEVICE_PRELOAD_MODULES = PRELOAD_MODULES + ("device_preload",)
+
 STDERR_TAIL_CHARS = 500     # stderr kept for error messages, as in V1
 _STDERR_KEEP_BYTES = 4096   # bytes buffered while reading (the rest is dropped)
 _REAP_TIMEOUT_S = 5.0       # max wait for a killed child's exit status
@@ -61,6 +80,51 @@ _DRAIN_BUDGET_S = 1.0       # max time spent emptying the pipes after the child 
 
 _ctx = multiprocessing.get_context("forkserver")
 _ctx.set_forkserver_preload(list(PRELOAD_MODULES))
+
+# The device lane: a second forkserver (``ForkServer`` is an ordinary class; the one above is just the
+# module-level instance) and a Process class that starts its children from it.
+_DEVICE_SERVER = mp_forkserver.ForkServer()
+_DEVICE_SERVER.set_forkserver_preload(list(DEVICE_PRELOAD_MODULES))
+
+
+class _DevicePopen(popen_forkserver.Popen):
+    """``popen_forkserver.Popen`` that launches through ``_DEVICE_SERVER`` (the stdlib's ``_launch`` uses the default one)."""
+
+    def _launch(self, process_obj):
+        prep_data = mp_spawn.get_preparation_data(process_obj._name)
+        buf = io.BytesIO()
+        mp_context.set_spawning_popen(self)
+        try:
+            mp_reduction.dump(prep_data, buf)
+            mp_reduction.dump(process_obj, buf)
+        finally:
+            mp_context.set_spawning_popen(None)
+
+        self.sentinel, w = _DEVICE_SERVER.connect_to_new_process(self._fds)
+        _parent_w = os.dup(w)
+        self.finalizer = mp_util.Finalize(self, mp_util.close_fds, (_parent_w, self.sentinel))
+        with open(w, "wb", closefd=True) as f:
+            f.write(buf.getbuffer())
+        self.pid = mp_forkserver.read_signed(self.sentinel)
+
+
+class _DeviceProcess(mp_context.ForkServerProcess):
+    @staticmethod
+    def _Popen(process_obj):
+        return _DevicePopen(process_obj)
+
+
+class _Lane:
+    """One forkserver and the Process class that starts jobs from it."""
+
+    def __init__(self, name: str, process_class, server):
+        self.name = name
+        self.process_class = process_class
+        self.server = server
+
+
+_LEAN_LANE = _Lane("lean", _ctx.Process, mp_forkserver._forkserver)
+_DEVICE_LANE = _Lane("device", _DeviceProcess, _DEVICE_SERVER)
 
 
 class RunnerBusy(Exception):
@@ -79,14 +143,19 @@ class Outcome:
 
 
 class WarmPool:
-    def __init__(self, max_jobs: int, wait_s: float, env: dict):
+    def __init__(self, max_jobs: int, wait_s: float, env: dict, max_device_jobs: int | None = None):
         self.max_jobs = max_jobs
         self.wait_s = wait_s
         self._env = dict(env)
         self._slots = threading.BoundedSemaphore(max_jobs)
+        self.max_device_jobs = max(1, min(max_jobs, max_device_jobs if max_device_jobs else max_jobs))
+        self._device_slots = threading.BoundedSemaphore(self.max_device_jobs)   # V2-F5: device jobs at once
         self._lock = threading.Lock()
+        self._device_lock = threading.Lock()     # starting the device lane
         self._in_flight = 0
+        self._device_in_flight = 0
         self._preloaded = None   # list of modules, once the start-up probe has run
+        self._device_probe = None   # the device lane's start-up probe result, once it is running (V2-F5)
 
     # ── Public API ───────────────────────────────────────────────────────────
 
@@ -103,35 +172,76 @@ class WarmPool:
             log.warning("Runner pool: forkserver could not preload %s", ", ".join(missing))
         log.info("Runner pool ready in %d ms (preloaded: %s)", out.elapsed_ms, ", ".join(loaded))
 
-    def run(self, kind: str, payload, timeout: float) -> Outcome:
-        """Run one job in a fresh process. Raises ``RunnerBusy`` when no slot frees up in time."""
-        if not self._slots.acquire(timeout=self.wait_s):
+    def run(self, kind: str, payload, timeout: float, device: bool = False) -> Outcome:
+        """
+        Run one job in a fresh process. Raises ``RunnerBusy`` when no slot frees up in time.
+        ``device=True`` (V2-F5): the job needs the fake IBM devices, so it forks from the device lane
+        (started now if this is the first) and counts against ``max_device_jobs`` too.
+        """
+        if device and not self._device_slots.acquire(timeout=self.wait_s):
             raise RunnerBusy()
+        try:
+            if not self._slots.acquire(timeout=self.wait_s):
+                raise RunnerBusy()
+        except RunnerBusy:
+            if device:
+                self._device_slots.release()
+            raise
         with self._lock:
             self._in_flight += 1
+            self._device_in_flight += 1 if device else 0
         try:
-            return self._run_child(job.run, (kind, payload, self._env), timeout)
+            if device:
+                self._ensure_device_lane()
+            return self._run_child(job.run, (kind, payload, self._env), timeout,
+                                   _DEVICE_LANE if device else _LEAN_LANE)
         finally:
             with self._lock:
                 self._in_flight -= 1
+                self._device_in_flight -= 1 if device else 0
             self._slots.release()
+            if device:
+                self._device_slots.release()
+
+    def _ensure_device_lane(self) -> None:
+        """Start the device lane's forkserver (once) and record what it preloaded. Failure is retried by the next job."""
+        if self._device_probe is not None:
+            return
+        with self._device_lock:
+            if self._device_probe is not None:
+                return
+            out = self._run_child(job.probe, (list(DEVICE_PRELOAD_MODULES),), timeout=120, lane=_DEVICE_LANE)
+            probe = out.result or {}
+            if not isinstance(probe.get("preloaded"), list):
+                log.error("Runner pool: the device lane failed to start (%s)", _describe(out))
+                return
+            self._device_probe = probe
+            log.info("Runner pool: device lane ready in %d ms (%d fake devices)", out.elapsed_ms, probe.get("devices", 0))
 
     def health(self) -> dict:
         with self._lock:
-            in_flight = self._in_flight
+            in_flight, device_in_flight = self._in_flight, self._device_in_flight
+        probe = self._device_probe
         return {
             "ready": self._preloaded is not None and _forkserver_alive(),
             "preloaded": list(self._preloaded or []),
             "inFlight": in_flight,
             "max": self.max_jobs,
+            # V2-F5: the device lane starts on the first device job; `devices` = backends it loaded
+            "deviceLane": {
+                "started": probe is not None and _forkserver_alive(_DEVICE_SERVER),
+                "devices": (probe or {}).get("devices", 0),
+                "inFlight": device_in_flight,
+                "max": self.max_device_jobs,
+            },
         }
 
     # ── One child process ────────────────────────────────────────────────────
 
-    def _run_child(self, target, args: tuple, timeout: float) -> Outcome:
+    def _run_child(self, target, args: tuple, timeout: float, lane: _Lane = _LEAN_LANE) -> Outcome:
         res_r, res_w = _ctx.Pipe(duplex=False)
         err_r, err_w = _ctx.Pipe(duplex=False)
-        proc = _ctx.Process(target=target, args=(res_w, err_w, *args), name="runner-job")
+        proc = lane.process_class(target=target, args=(res_w, err_w, *args), name="runner-job")
         # The deadline covers process start-up too, as the V1 subprocess timeout did.
         started = time.monotonic()
         deadline = started + timeout
@@ -264,12 +374,13 @@ def _read_status(proc, timeout: float):
         return ("lost", None)
 
 
-def _forkserver_alive() -> bool:
+def _forkserver_alive(server=None) -> bool:
     """
-    True if this process's forkserver is running. Uses CPython's private
-    forkserver state (Python is pinned in the Dockerfile); used for /health.
+    True if this process's forkserver (default: the lean lane's; or *server*, the device lane's) is
+    running. Uses CPython's private forkserver state (Python is pinned in the Dockerfile); used for /health.
     """
-    pid = getattr(getattr(mp_forkserver, "_forkserver", None), "_forkserver_pid", None)
+    server = server if server is not None else getattr(mp_forkserver, "_forkserver", None)
+    pid = getattr(server, "_forkserver_pid", None)
     if pid is None:
         return False
     try:
