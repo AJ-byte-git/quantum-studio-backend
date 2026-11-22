@@ -1,4 +1,4 @@
-// /api/circuit analysis routes (V2-F4, V2-F6, V2-F5): `parameterValues` on every op, /observable, /sweep and /equivalence
+// /api/circuit analysis routes: `parameterValues` on every op, /observable, /sweep and /equivalence
 // validation and payloads, the runner's UNBOUND_PARAMETERS body passing through, and the `target` (fake IBM device)
 // on /simulate, /noise and /optimize plus GET /devices. Run with `npm test` (Node 20+).
 //
@@ -232,7 +232,7 @@ test('rate limits: /equivalence is in the shared 30/min analysis bucket, not the
   assert.equal((await post('/observable', { code: CODE, circuit: 'qc', observable: 'Z0' }, ip)).status, 200, 'the interactive bucket is untouched');
 });
 
-// ── V2-F5: the Target switch ────────────────────────────────────────────────
+// ── The Target switch ──────────────────────────────────────────────────────
 
 const DEVICE = { type: 'device', name: 'fake_brisbane' };
 

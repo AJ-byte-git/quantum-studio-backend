@@ -4,7 +4,7 @@ import { AppError, catchAsync } from '../middleware/errorHandler.js';
 import { authFlowLimiter, refreshLimiter } from '../middleware/rateLimit.js';
 
 /**
- * Sign-in token flow for the VS Code extension (V2-AUTH):
+ * Sign-in token flow for the VS Code extension:
  *
  *   GET  /login     validate the loopback redirect, store state + PKCE verifier in
  *                   Redis, send the browser to Keycloak (offline_access requested)

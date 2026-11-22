@@ -1,7 +1,7 @@
 import { applyEdits, changedLines, describeLines } from './editing.js';
 
 /**
- * The seven agent tools (V2-F7). Each executor gets the run context and the model's arguments and returns
+ * The seven agent tools. Each executor gets the run context and the model's arguments and returns
  * `{ response, step? }`: `response` goes back to the model as the function response (data), `step` is the
  * one-line action/result shown in the run log (U2: our wording, never the model's text).
  *

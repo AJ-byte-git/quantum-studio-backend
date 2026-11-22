@@ -1,6 +1,6 @@
 """
-diagnostics — quantum lint rules for /extract  (V2 spec §6, "F3")
-==================================================================
+diagnostics — quantum lint rules for /extract
+=============================================
 
 ``run_diagnostics()`` checks one extracted circuit and returns a list of::
 
@@ -43,7 +43,7 @@ try:  # location of these helpers in Qiskit 2.x
 except ImportError:  # pragma: no cover — older layout
     from qiskit.circuit.controlflow._builder_utils import condition_resources, node_resources
 
-DEPTH_WARNING = 50   # same threshold as the V1 Monitor card
+DEPTH_WARNING = 50   # same threshold the Monitor card has always used
 
 # Operations that are not "gates" for the order-dependent rules.
 _PASSIVE = frozenset({"barrier", "delay", "break_loop", "continue_loop"})
@@ -333,7 +333,7 @@ def measure_untouched(ctx):
 
 @rule("unused-qubit", "info")
 def unused_qubit(ctx):
-    """No operation touches a qubit (barriers ignored). Text as in V1."""
+    """No operation touches a qubit (barriers ignored). Same text as the Monitor card."""
     unused = ctx.stats["unusedQubits"]
     if unused:
         text = (f"Qubit {unused[0]} unused" if len(unused) == 1
@@ -343,13 +343,13 @@ def unused_qubit(ctx):
 
 @rule("depth", "info")
 def depth(ctx):
-    """Depth above DEPTH_WARNING. Text as in V1."""
+    """Depth above DEPTH_WARNING. Same text as the Monitor card."""
     d = ctx.stats["depth"]
     if d > DEPTH_WARNING:
         ctx.report(ctx.creation_line, f"Depth {d} — may be slow to simulate", [])
 
 
-# ── LintQ analyses (arXiv 2310.00718) taken for V2 ───────────────────────────
+# ── LintQ analyses (arXiv 2310.00718) ───────────────────────────────────
 
 @rule("double-measure", "info")
 def double_measure(ctx):

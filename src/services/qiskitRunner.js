@@ -15,13 +15,13 @@ const QISKIT_RUNNER_URL = process.env.QISKIT_RUNNER_URL || 'http://localhost:500
  *   502 RUNNER_UNAVAILABLE  runner unreachable (ECONNREFUSED, DNS, …)
  *   4xx (runner's status)   runner rejected the request; its `error`, `code` and (for runtime
  *                           errors in the user's code) `line`, `rule` for a compose/append width mistake,
- *                           and `parameters` for UNBOUND_PARAMETERS (V2-F1), pass through
+ *                           and `parameters` for UNBOUND_PARAMETERS, pass through
  *   503 RUNNER_BUSY         every runner job slot stayed busy (transient); the runner's
  *                           Retry-After header passes through
  *   502 INTERNAL_ERROR      runner answered any other 5xx (its message passes through, and
  *                           its code if it sent one) or returned a body that is not valid JSON
  *
- * `signal` (V2-F7 agent runs) aborts the call too, e.g. when the run is cancelled; that rejects with
+ * `signal` (used by agent runs) aborts the call too, e.g. when the run is cancelled; that rejects with
  * 499 CLIENT_CLOSED like a client disconnect.
  *
  * @param {string} path   runner path, e.g. '/extract'
@@ -84,8 +84,8 @@ export async function callRunner(path, payload, { timeoutMs, res, method = 'POST
     if (!resp.ok) {
       const message = data?.error || `qiskit-runner returned HTTP ${resp.status}`;
       if (resp.status >= 400 && resp.status < 500) {
-        // `line` (V2-F3) is the source line of a runtime error in the user's code;
-        // `parameters` (V2-F1) the unbound parameter names of UNBOUND_PARAMETERS.
+        // `line` is the source line of a runtime error in the user's code;
+        // `parameters` the unbound parameter names of UNBOUND_PARAMETERS.
         throw new AppError(message, resp.status, data?.code, undefined, data?.line, data?.rule, data?.parameters);
       }
       if (resp.status === 503 && data?.code === 'RUNNER_BUSY') {

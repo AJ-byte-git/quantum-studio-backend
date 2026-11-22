@@ -1,6 +1,6 @@
 """
-inspector — the step-through State Inspector (V2 spec §4, "F1")
-===============================================================
+inspector — the step-through State Inspector
+============================================
 
 ``circuit_analyzer.py`` runs ``inspect_circuit()`` for ``POST /inspect``. One
 request returns the state after **every** top-level instruction of one
@@ -68,10 +68,10 @@ from qiskit.circuit import ControlFlowOp, Gate, Instruction
 from binding import bind_parameters
 from sandbox import SandboxError
 
-MAX_QUBITS = 12            # V2 spec §4.3
-MAX_STEPS = 200            # instructions evaluated per request (V2 spec §4.3)
-TOP_AMPLITUDES = 16        # V2 spec §4.2
-MIN_PROBABILITY = 1e-6     # V2 spec §4.2
+MAX_QUBITS = 12            # qubit cap
+MAX_STEPS = 200            # instructions evaluated per request
+TOP_AMPLITUDES = 16        # amplitudes listed per step
+MIN_PROBABILITY = 1e-6     # smaller probabilities are left out
 DENSE_MAX_QUBITS = 6       # larger gates go through their definition (see "Evolution")
 MAX_DEFINITION_DEPTH = 32  # nesting of definitions followed before giving up
 

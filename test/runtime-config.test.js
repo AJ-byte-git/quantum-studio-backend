@@ -1,4 +1,4 @@
-// V2-T (spec T1): timeouts and Gemini pacing from the environment, their validation, and the layering check
+// Timeouts and Gemini pacing from the environment, their validation, and the layering check
 // (runner < API < extension). Run: npm test
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -11,7 +11,7 @@ import { AGENT_CAPS, DEFAULT_TOOL_TIMEOUTS } from '../src/services/agent/agentSe
 
 const NAMES = Object.keys(RUNTIME_KNOBS);
 
-test('unset: every default equals the value before V2-T', () => {
+test('unset: every default equals the value that applied before these variables existed', () => {
   const { values, errors } = parseRuntimeConfig({});
   assert.deepEqual(errors, []);
   assert.deepEqual(values, {

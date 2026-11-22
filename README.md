@@ -89,7 +89,7 @@ The backend coordinates between:
 ### API Key Management
 - Secure encrypted storage (AES-256-GCM)
 - Per-key model configuration
-- Support for multiple providers (Gemini, OpenAI, Anthropic)
+- Google Gemini is the only supported provider
 
 ---
 
@@ -451,7 +451,7 @@ CPU, memory, qubit caps, runner timeouts and concurrency are set in `docker-comp
 
 The container can run at most 256 processes and threads together (`pids` under `deploy.resources.limits`), which stops runaway process creation in user code. While user code holds that cap (a fork bomb), other requests get `503 RUNNER_BUSY` at once; the run is killed at its timeout, a sweeper also removes processes that escaped its process group, and the runner recovers by itself (`qiskit-runner/test_forkbomb.py` checks this in a throwaway container).
 
-Simulation libraries (OpenBLAS, OpenMP, Aer) use as many threads as the container's CPU quota allows (`cpus`, rounded up; 1 by default), not one per CPU of the host: with `cpus: "1.0"`, more threads only made runs slower. Set `OMP_NUM_THREADS` under `environment:` to override it. Measured with all V2 features: idle 22 processes and threads, peak 30 under 4 concurrent noise runs.
+Simulation libraries (OpenBLAS, OpenMP, Aer) use as many threads as the container's CPU quota allows (`cpus`, rounded up; 1 by default), not one per CPU of the host: with `cpus: "1.0"`, more threads only made runs slower. Set `OMP_NUM_THREADS` under `environment:` to override it. Measured with every feature in use: idle 22 processes and threads, peak 30 under 4 concurrent noise runs.
 
 ### Runner dependencies
 

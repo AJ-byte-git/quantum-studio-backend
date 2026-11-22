@@ -1,5 +1,5 @@
 """
-Tests for ``equivalence.py``: ``/equivalence`` and the Optimize self-check (V2-F6).
+Tests for ``equivalence.py``: ``/equivalence`` and the Optimize self-check.
 
 Run inside the runner image (or any environment with the runner's requirements)::
 
@@ -67,7 +67,7 @@ def pair(a_body, b_body, n=1, nb=None, clbits=0):
                f"b = QuantumCircuit({nb}{c})\n{dedent(b_body).strip()}\n")
 
 
-# ── the cases from the spec ──────────────────────────────────────────────────
+# ── the basic cases ──────────────────────────────────────────────────────────
 
 def run_basic():
     r = result(pair("a.h(0)\na.h(0)", "pass"))

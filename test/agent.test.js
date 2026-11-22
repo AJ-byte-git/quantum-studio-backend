@@ -1,4 +1,4 @@
-// V2-F7: Agent mode and the hardened Gemini client. Run with `npm test` (Node 20+).
+// Agent mode and the hardened Gemini client. Run with `npm test` (Node 20+).
 //
 // The real /api/ai router, agent loop, tools, Gemini client (pointed at a FAKE Gemini HTTP server with scripted
 // function-call answers, so URLs and headers are really on the wire) and error handler run. Keycloak, the DB key

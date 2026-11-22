@@ -8,11 +8,11 @@ const router = express.Router();
 
 /**
  * POST /api/analytics
- * Log a client-side analytics event. **Authenticated only** (V2 spec T3): a request without a valid Bearer token
+ * Log a client-side analytics event. **Authenticated only**: a request without a valid Bearer token
  * is rejected by `protect` (keycloak-connect, bearer-only: 403) before this handler runs, so there are no
  * anonymous events and `user_id` is always set.
  *
- * (Until V2-T this route used `keycloak.checkSso()`, documented as "optional auth". In bearer-only mode that
+ * (An earlier version of this route used `keycloak.checkSso()`, documented as "optional auth". In bearer-only mode that
  * rejected plain unauthenticated requests too, but its `?error=login_required` branch let a second request with
  * the same session cookie through with no user. `protect` has no such path.)
  *

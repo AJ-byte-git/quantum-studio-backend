@@ -1,12 +1,11 @@
 /**
  * Custom Error Class for application-level errors.
  *
- * `code` is an optional machine-readable error code (e.g. 'CIRCUIT_NOT_FOUND',
- * spec §12.2). `headers` are optional response headers the error handler sets
+ * `code` is an optional machine-readable error code (e.g. 'CIRCUIT_NOT_FOUND'). `headers` are optional response headers the error handler sets
  * (e.g. `{ 'Retry-After': '1' }`). `line` is the optional 1-based source line
  * of a user-code runtime error and `rule` the diagnostics rule id the runner
- * gave it, e.g. 'compose-width' (both V2-F3). `parameters` is the list of
- * unbound parameter names of an UNBOUND_PARAMETERS error (V2-F1). Existing
+ * gave it, e.g. 'compose-width'. `parameters` is the list of
+ * unbound parameter names of an UNBOUND_PARAMETERS error. Existing
  * `new AppError(msg, status)` calls are unaffected.
  */
 export class AppError extends Error {

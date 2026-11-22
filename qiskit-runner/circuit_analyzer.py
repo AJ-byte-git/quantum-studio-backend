@@ -3,10 +3,10 @@ Quantum Circuit Analyzer
 ========================
 
 Runs one analysis operation on one circuit from the user's code, for
-``/simulate``, ``/statevector``, ``/noise`` and ``/optimize`` (spec §12.4–§12.7),
-``/inspect`` (the step-through State Inspector, V2 spec §4; ``inspector.py``),
-``/observable`` and ``/sweep`` (⟨O⟩ and parameter sweeps, V2 spec §7; ``observable.py``),
-and ``/equivalence`` (do two circuits do the same thing, V2 spec §9; ``equivalence.py``, which
+``/simulate``, ``/statevector``, ``/noise`` and ``/optimize``,
+``/inspect`` (the step-through State Inspector; ``inspector.py``),
+``/observable`` and ``/sweep`` (⟨O⟩ and parameter sweeps; ``observable.py``),
+and ``/equivalence`` (do two circuits do the same thing; ``equivalence.py``, which
 also gives ``/optimize`` its ``selfCheck``).
 ``app.py`` calls ``run_analysis(request)`` inside a job process forked from the
 warm pool (``pool.py`` / ``job.py``). It can also be run standalone for
@@ -20,7 +20,7 @@ request (a dict; one JSON object on stdin when standalone)::
         "code":    "<python source>",
         "circuit": "<variable name>",   # "equivalence": "circuitA" and "circuitB" instead
         "params":  { ... op-specific, already validated by app.py ...,
-                     "parameterValues": { "<name>": number }   # every op, V2-F4 },
+                     "parameterValues": { "<name>": number }   # every op },
         "limits":  { "maxSimQubits": 20, "maxSvQubits": 16 }
     }
 
@@ -32,21 +32,21 @@ result (a dict; one JSON object on stdout when standalone)::
     { "success": true,  "result": { ... } }
     { "success": false, "code": "<ERROR_CODE>", "error": "<message>" }
 
-A failure may also carry ``line`` (a runtime error in the user's code, V2-F3),
-``rule`` (``"compose-width"``, V2-F3) and, for ``UNBOUND_PARAMETERS``,
-``parameters`` (the unbound names, V2-F1; every op since V2-F4), and
-``httpStatus`` (an HTTP status override that ``app.py`` consumes, V2-F4).
+A failure may also carry ``line`` (a runtime error in the user's code),
+``rule`` (``"compose-width"``) and, for ``UNBOUND_PARAMETERS``,
+``parameters`` (the unbound names; every op reports it), and
+``httpStatus`` (an HTTP status override that ``app.py`` consumes).
 
-Target (V2 spec §8, "F5"): ``simulate``, ``noise`` (model ``"device"``) and ``optimize`` take
+Target: ``simulate``, ``noise`` (model ``"device"``) and ``optimize`` take
 ``params["target"] = {"type": "device", "name": "<fake IBM device>"}`` (absent or ``{"type":
 "ideal"}``: today's behaviour). The device side lives in ``devices.py``; every ideal field of
 the result stays, and a device result adds ``device``, ``map`` and ``details``.
 
-Parameters (V2-F4): ``analyze()`` binds ``params["parameterValues"]`` through
+Parameters: ``analyze()`` binds ``params["parameterValues"]`` through
 ``binding.bind_parameters`` for simulate, statevector and noise (a circuit with
 unbound parameters → 422 UNBOUND_PARAMETERS). ``/optimize`` transpiles the
 *bound* circuit when values are given and the circuit unbound when none are
-(today's V1/V2 behaviour; the gate counts then include the parametrised gates).
+(the gate counts then include the parametrised gates).
 ``/inspect``, ``/observable`` and ``/sweep`` bind themselves because they need
 the unbound circuit for source lines (and ``/sweep`` binds one parameter per point).
 """
@@ -80,7 +80,7 @@ SEED_TRANSPILER = 42
 SV_MIN_PROBABILITY = 1e-12
 SV_MAX_TERMS = 64
 
-# thermal_relaxation model constants (spec §12.6), in microseconds
+# thermal_relaxation model constants, in microseconds
 T1_US = 50.0
 T2_US = 70.0
 
@@ -293,7 +293,7 @@ def op_noise(qc, params, limits):
 
     _check_qubits(qc, limits["maxSimQubits"], "Noise simulation")
     model = params["model"]
-    if model == "device":   # the chip's measured errors (V2 spec §8); the other models ignore `target`
+    if model == "device":   # the chip's measured errors; the other models ignore `target`
         return _op_noise_device(qc, params)
     p = float(params["p"])
 
@@ -386,7 +386,7 @@ def op_optimize(qc, params, limits):
         "basisGates": sorted(BASIS_GATES),
         "before": _summary(before),
         "after": _summary(after),
-        # V2-F6: the circuit as written (bound) against the optimized one, layout-aware
+        # The circuit as written (bound) against the optimized one, layout-aware
         "selfCheck": check_optimized(qc, after, limits),
     }
 
@@ -423,7 +423,7 @@ def _op_optimize_device(qc, params, limits, name: str, level: int):
 
 
 def op_inspect(qc, params, limits):
-    """Every step of the circuit's unitary prefix (V2 spec §4; see ``inspector.py``)."""
+    """Every step of the circuit's unitary prefix (see ``inspector.py``)."""
     from inspector import inspect_circuit
 
     # The user code ran with line tracking on (analyze()): each step gets its line.
@@ -435,21 +435,21 @@ def op_inspect(qc, params, limits):
 
 
 def op_observable(qc, params, limits):
-    """⟨O⟩ for a Pauli observable (V2 spec §7; see ``observable.py``)."""
+    """⟨O⟩ for a Pauli observable (see ``observable.py``)."""
     from observable import op_observable as run
 
     return run(qc, params, limits)
 
 
 def op_sweep(qc, params, limits):
-    """⟨O⟩ against one parameter (V2 spec §7; see ``observable.py``)."""
+    """⟨O⟩ against one parameter (see ``observable.py``)."""
     from observable import op_sweep as run
 
     return run(qc, params, limits)
 
 
 def op_equivalence(circuits, params, limits):
-    """Do two circuits do the same thing? (V2 spec §9; see ``equivalence.py``). *circuits* = [A, B]."""
+    """Do two circuits do the same thing? (see ``equivalence.py``). *circuits* = [A, B]."""
     from equivalence import op_equivalence as run
 
     return run(circuits, params, limits)
@@ -466,7 +466,7 @@ OPS = {
     "equivalence": op_equivalence,
 }
 
-# Ops that need each instruction's source line (sandbox line tracking, V2 spec §3).
+# Ops that need each instruction's source line (sandbox line tracking).
 TRACK_LINES_OPS = frozenset({"inspect", "observable", "sweep", "equivalence"})
 
 # Ops that bind parameterValues themselves (they need the unbound circuit first).
@@ -487,7 +487,7 @@ def analyze(request: dict) -> dict:
     params = request.get("params") or {}
 
     namespace = run_user_code(request["code"], track_lines=request.get("op") in TRACK_LINES_OPS)
-    if request["op"] == "equivalence":   # two circuits from the same run (V2-F6)
+    if request["op"] == "equivalence":   # two circuits from the same run
         qc = [get_circuit(namespace, request["circuitA"]), get_circuit(namespace, request["circuitB"])]
     else:
         qc = get_circuit(namespace, request["circuit"])
@@ -513,13 +513,13 @@ def run_analysis(request: dict) -> dict:
         return {"success": True, "result": analyze(request)}
     except SandboxError as exc:
         out = {"success": False, "code": exc.code, "error": exc.message}
-        if exc.line is not None:   # runtime error in the user's code (V2-F3)
+        if exc.line is not None:   # runtime error in the user's code
             out["line"] = exc.line
         if exc.rule is not None:
             out["rule"] = exc.rule
-        if exc.parameters is not None:   # UNBOUND_PARAMETERS (V2-F1)
+        if exc.parameters is not None:   # UNBOUND_PARAMETERS
             out["parameters"] = exc.parameters
-        if exc.status is not None:       # HTTP status override, read and removed by app.py (V2-F4)
+        if exc.status is not None:       # HTTP status override, read and removed by app.py
             out["httpStatus"] = exc.status
         return out
     except Exception as exc:

@@ -34,12 +34,12 @@ const corsOrigins = (process.env.CORS_ORIGINS || '')
 if (corsOrigins.length > 0) {
   app.use(cors({ origin: corsOrigins, credentials: true }));
 }
-// Circuit routes accept up to 100,000 characters of code (spec §12.8), which can
+// Circuit routes accept up to 100,000 characters of code, which can
 // exceed the default 100kb once JSON-escaped. Must come before the global parser.
 app.use('/api/circuit', express.json({ limit: '1mb' }));
 // Auth bodies are a code or a token (a few KB at most).
 app.use('/api/auth', express.json({ limit: '16kb' }));
-// /api/ai (V2-F7): Agent mode sends the whole active file (up to 100,000 characters, like /api/circuit), and
+// /api/ai: Agent mode sends the whole active file (up to 100,000 characters, like /api/circuit), and
 // POST /api/ai/models carries a raw API key. A malformed body's parse error can quote the body, so it is replaced
 // by a fixed message before the error handler logs or returns it.
 const aiJson = express.json({ limit: '1mb' });
@@ -62,7 +62,7 @@ async function start() {
   if (missing.length > 0) {
     throw new Error(`Missing critical environment variables: ${missing.join(', ')}`);
   }
-  // Optional knobs (V2-T): timeouts and Gemini pacing; an invalid value stops the start.
+  // Optional knobs: timeouts and Gemini pacing; an invalid value stops the start.
   const runtime = validateRuntimeConfig();
   console.log(describeRuntimeConfig(runtime));
 
@@ -72,7 +72,7 @@ async function start() {
   // 2. Session + Keycloak (must come before routes)
   app.use(sessionMiddleware);
   // keycloak-connect answers its `logout` path for every HTTP method with a browser redirect.
-  // POST /api/auth/logout is the extension's back-channel logout (V2-AUTH), so it skips this
+  // POST /api/auth/logout is the extension's back-channel logout, so it skips this
   // middleware; GET /api/auth/logout keeps the old behaviour.
   const keycloakMiddleware = express.Router().use(keycloak.middleware({ logout: '/api/auth/logout', admin: '/' }));
   app.use((req, res, next) =>
@@ -83,7 +83,7 @@ async function start() {
     res.json({ message: "Quantum Studio Backend API is running", health: "/health" });
   });
 
-  // Unauthenticated. `timeouts` (V2-T): the effective API → runner timeouts, so the extension can warn when
+  // Unauthenticated. `timeouts`: the effective API → runner timeouts, so the extension can warn when
   // its own (quantumStudio.timeouts.*) are not longer (runner < API < extension).
   app.get("/health", (_req, res) => {
     res.json({

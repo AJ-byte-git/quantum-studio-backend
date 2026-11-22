@@ -14,13 +14,13 @@ import { createAgentService, AGENT_CAPS } from '../services/agent/agentService.j
 import { runtimeConfig } from '../config/runtime.js';
 
 /**
- * /api/ai: Ask (`POST /chat`), the model list for Settings (`/models`) and Agent mode (`/agent`, V2-F7).
+ * /api/ai: Ask (`POST /chat`), the model list for Settings (`/models`) and Agent mode (`/agent`).
  *
  * `createAiRouter(deps)` builds the router from its dependencies so the tests can use a fake Gemini, a fake key
  * store and a fake runner; the default export uses the real ones.
  */
 
-const MAX_CODE_CHARS = 100_000;        // the /api/circuit code limit (spec §12.1)
+const MAX_CODE_CHARS = 100_000;        // the /api/circuit code limit
 const MAX_GOAL_CHARS = 2_000;
 const MAX_FILE_NAME_CHARS = 255;
 const MAX_KEY_CHARS = 512;
@@ -78,7 +78,7 @@ export function createAiRouter({
   log = console,
 } = {}) {
   const router = express.Router();
-  // V2-T: the run's wall-clock cap and the per-call timeouts come from the environment (src/config/runtime.js).
+  // The run's wall-clock cap and the per-call timeouts come from the environment (src/config/runtime.js).
   const cfg = runtimeConfig();
   const agent = agentService ?? createAgentService({
     gemini, catalog, pacer, keyStore, runner, account, log,
@@ -219,7 +219,7 @@ export function createAiRouter({
   }));
 
   /**
-   * Model list for Settings (V2-F7, 1b): `{ source: 'live' | 'fallback', models: [{ id, displayName, tier,
+   * Model list for Settings: `{ source: 'live' | 'fallback', models: [{ id, displayName, tier,
    * recommended }], reason? }`. Text models that support generateContent only; see gemini.js catalogFromList.
    *
    * POST /api/ai/models { key }   a key being added: validated against Google and never stored or logged.
@@ -250,7 +250,7 @@ export function createAiRouter({
   }));
 
   /**
-   * Agent mode (V2-F7, spec §10). Polling transport (F7-3).
+   * Agent mode. Polling transport.
    *   POST   /api/ai/agent         { goal, fileText, fileName, documentVersion, apiKeyId?, selectedCircuit? } → 202 run view
    *   GET    /api/ai/agent/:runId  → { runId, status, steps[], proposal?, verification?, usage, explanation?, reason? }
    *   DELETE /api/ai/agent/:runId  cancels (the loop stops at the next step; in-flight calls are aborted)

@@ -1,12 +1,12 @@
 """
-Tests for the step-through State Inspector (``inspector.py``, ``/inspect``, V2-F1).
+Tests for the step-through State Inspector (``inspector.py``, ``/inspect``).
 
 Run inside the runner image (or any environment with the runner's requirements)::
 
     docker run --rm -v "$PWD/qiskit-runner":/runner:ro --entrypoint python \
         quantum-studio-backend-qiskit-runner /runner/test_inspect.py
 
-Covers the verification list of the V2-F1 session: Bell, the Y sign
+Covers: Bell, the Y sign
 convention, an analytic rx, GHZ, a library gate as one step, a Python loop,
 the stop rule (measure, reset, if_test, initialize, a measuring sub-circuit),
 barriers, the qubit cap, truncation, unbound parameters, and a cross-check of

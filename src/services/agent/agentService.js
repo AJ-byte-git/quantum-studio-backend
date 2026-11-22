@@ -8,11 +8,11 @@ import { executeTool, runExtraction, currentAttempt } from './tools.js';
 import { describeLines } from './editing.js';
 
 /**
- * Agent runs (V2-F7): a Gemini function-calling loop over the seven tools, with the caps of spec F7-2 and the
- * free-tier budget of the F7 prompt (1b).
+ * Agent runs: a Gemini function-calling loop over the seven tools, with caps on edits and runner calls and
+ * a budget sized for the Gemini free tier.
  *
- * Run store: in memory, in this Node process. The backend is a single local process (spec §12.9 makes the same
- * choice for rate limits), a run holds live AbortControllers that cannot be serialised anyway, and a run is
+ * Run store: in memory, in this Node process. The backend is a single local process (the rate limits make the same
+ * choice), a run holds live AbortControllers that cannot be serialised anyway, and a run is
  * worthless after a restart (its HTTP calls are gone). Finished runs are dropped 15 minutes after they end.
  *
  * Status: queued → running → succeeded | unverified | failed | cancelled.
@@ -32,7 +32,7 @@ export const AGENT_CAPS = Object.freeze({
   toolCallsPerTurn: 8,
 });
 export const RUN_TTL_MS = 15 * 60 * 1000;
-/** Per-call limits inside a run (each is also cut to the run's remaining time). ai.js passes the env values (V2-T). */
+/** Per-call limits inside a run (each is also cut to the run's remaining time). ai.js passes the env values. */
 export const DEFAULT_TOOL_TIMEOUTS = Object.freeze({ extractMs: 8_000, analyzeMs: 25_000, geminiMs: 30_000 });
 const TERMINAL = new Set(['succeeded', 'unverified', 'failed', 'cancelled']);
 const MAX_STEPS = 80;
@@ -58,7 +58,7 @@ const sha256 = (s) => crypto.createHash('sha256').update(s, 'utf8').digest('hex'
  * @param {object} deps.keyStore      `{ pickKey(userId, apiKeyId) → { id, label, model, secret }, incrementUsage(id, n) }`
  * @param {Function} deps.runner      `(path, payload, { signal, timeoutMs }) → data` (callRunner)
  * @param {Function} deps.account     `(sub, path) → void`; throws 429 RATE_LIMITED when the shared bucket is full
- * @param {object} [deps.timeouts]    `{ extractMs, analyzeMs, geminiMs }` per call (DEFAULT_TOOL_TIMEOUTS; V2-T env values from ai.js)
+ * @param {object} [deps.timeouts]    `{ extractMs, analyzeMs, geminiMs }` per call (DEFAULT_TOOL_TIMEOUTS; ai.js passes the environment values)
  * @param {object} [deps.log]         console-like; every line goes through redact()
  */
 export function createAgentService({ gemini, catalog, pacer, keyStore, runner, account, log = console, now = () => Date.now(), caps = AGENT_CAPS, ttlMs = RUN_TTL_MS, timeouts = DEFAULT_TOOL_TIMEOUTS }) {

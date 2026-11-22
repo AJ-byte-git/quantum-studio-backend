@@ -1,4 +1,4 @@
-// V2-AUTH: sign-in token flow against a fake Keycloak and a fake Redis (no real login needed).
+// Sign-in token flow against a fake Keycloak and a fake Redis (no real login needed).
 // Run: npm test   (node --test test/*.test.js)
 import { test, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';

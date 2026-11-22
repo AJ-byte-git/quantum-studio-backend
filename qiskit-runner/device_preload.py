@@ -1,6 +1,6 @@
 """
-device_preload — load the fake IBM devices once, in the forkserver (V2 spec §8, "F5")
-=====================================================================================
+device_preload — load the fake IBM devices once, in the forkserver
+==================================================================
 
 ``pool.PRELOAD_MODULES`` lists this module. The forkserver imports it at start-up; every job
 process forked from it then inherits the loaded backends copy-on-write (a device run does not

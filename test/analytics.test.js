@@ -1,4 +1,4 @@
-// V2-T (spec T3): POST /api/analytics is authenticated-only. The real keycloak-connect middleware runs in
+// POST /api/analytics is authenticated-only. The real keycloak-connect middleware runs in
 // bearer-only mode (src/config/keycloak.js) against a fake Keycloak that serves a JWKS for a key made here, so a
 // token signed with it is accepted and anything else is not. The database and the user upsert are replaced by
 // recorders, so the test also proves that a rejected request never writes an event.
@@ -129,7 +129,7 @@ test('a forged, expired, wrong-issuer or wrong-type token is rejected', async ()
 });
 
 test('the old checkSso "login_required" round trip cannot get an anonymous event in', async () => {
-  // With keycloak.checkSso() (before V2-T), this first request set a session flag and redirected, and a second
+  // With keycloak.checkSso() (the earlier implementation), this first request set a session flag and redirected, and a second
   // request carrying that session cookie went through with no user.
   const first = await post(`${base}?error=login_required`);
   assertRejected(first, 'error=login_required');

@@ -7,7 +7,7 @@ import { createAuthStore } from '../services/authStore.js';
 import { createAuthFlowRouter } from './authFlow.js';
 const router = express.Router();
 
-// login, callback, exchange, refresh and POST logout (V2-AUTH): see authFlow.js.
+// login, callback, exchange, refresh and POST logout: see authFlow.js.
 router.use(createAuthFlowRouter({ store: createAuthStore(redisClient) }));
 
 /**

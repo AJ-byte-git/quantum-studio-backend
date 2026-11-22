@@ -1,5 +1,5 @@
 /**
- * Search/replace edits on the agent's working copy (V2-F7 `propose_edit`).
+ * Search/replace edits on the agent's working copy (`propose_edit`).
  *
  * Every block's `search` must occur exactly once in the text as it stands when that block is applied (blocks
  * apply in order). If any block fails, nothing changes: the caller keeps the old working copy and tells the

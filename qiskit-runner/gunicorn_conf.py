@@ -1,5 +1,5 @@
 """
-gunicorn settings that need code (V2-T). Loaded with ``--config /app/gunicorn_conf.py``; every
+gunicorn settings that need code. Loaded with ``--config /app/gunicorn_conf.py``; every
 other setting is on the command line in the Dockerfile.
 
 ``post_worker_init`` starts all of the gthread worker's request threads at once. The thread pool

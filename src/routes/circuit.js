@@ -6,7 +6,7 @@ import { callRunner } from '../services/qiskitRunner.js';
 import { runtimeConfig } from '../config/runtime.js';
 
 /**
- * Circuit endpoints (spec §12). Every route: protect → rate limiter → handler.
+ * Circuit endpoints. Every route: protect → rate limiter → handler.
  * The handler validates the body, then proxies to the qiskit-runner. The
  * runner validates again (defence in depth).
  */
@@ -14,20 +14,20 @@ const router = express.Router();
 
 const MAX_CODE_CHARS = 100_000;
 const MAX_SHOTS = 100_000;
-const MAX_PARAMETER_VALUES = 1_000;     // `parameterValues` entries (V2-F1; every analysis op since V2-F4)
+const MAX_PARAMETER_VALUES = 1_000;     // `parameterValues` entries (every analysis op takes them)
 const MAX_PARAMETER_NAME_CHARS = 200;
-const MAX_OBSERVABLE_CHARS = 1_000;     // /observable, /sweep `observable` (V2-F4)
+const MAX_OBSERVABLE_CHARS = 1_000;     // /observable, /sweep `observable`
 const MIN_SWEEP_POINTS = 2;
 const MAX_SWEEP_POINTS = 50;
 const NOISE_MODELS = ['depolarizing', 'bit_flip', 'phase_flip', 'thermal_relaxation', 'readout'];
-const DEVICE_NOISE_MODEL = 'device';   // V2-F5: the chip's measured errors; needs a device `target`, takes no `p`
+const DEVICE_NOISE_MODEL = 'device';   // The chip's measured errors; needs a device `target`, takes no `p`
 const DEVICE_NAME_RE = /^[A-Za-z0-9_]{1,64}$/;
 const CIRCUIT_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 const DEVICES_CACHE_MS = 60 * 60 * 1000;   // the curated device list never changes while the runner image is the same
 
 // API → runner timeouts: EXTRACT_TIMEOUT_MS (default 8 s; runner limit 5 s) and ANALYZE_TIMEOUT_MS (default 25 s;
-// runner limit 20 s) from the environment since V2-T (src/config/runtime.js).
+// runner limit 20 s) from the environment (src/config/runtime.js).
 
 // ── Validators ──────────────────────────────────────────────────────────────
 
@@ -105,7 +105,7 @@ function optionalSeed(body) {
 }
 
 /**
- * Optional `target` (V2-F5, simulate / noise / optimize): `{ type: 'ideal' }` or absent → undefined (today's
+ * Optional `target` (simulate / noise / optimize): `{ type: 'ideal' }` or absent → undefined (today's
  * behaviour); `{ type: 'device', name }` → that object. The runner owns the list of devices and answers an
  * unknown name with 400 VALIDATION_ERROR; this only checks the shape.
  */
@@ -127,7 +127,7 @@ const withTarget = (payload, target) => (target === undefined ? payload : { ...p
 const withSeed = (payload, seed) => (seed === undefined ? payload : { ...payload, seed });
 
 /**
- * Optional `parameterValues` (V2-F1, every analysis op since V2-F4):
+ * Optional `parameterValues` (every analysis op takes them):
  * `{ "<parameter name>": number }`. The runner binds them (one shared binder);
  * a circuit with a parameter that has no value gets 422 UNBOUND_PARAMETERS.
  */
@@ -151,7 +151,7 @@ function optionalParameterValues(body) {
 
 const withParameterValues = (payload, values) => (values === undefined ? payload : { ...payload, parameterValues: values });
 
-/** `observable` (V2-F4): a non-empty string of at most 1,000 characters; the runner owns the syntax rules. */
+/** `observable`: a non-empty string of at most 1,000 characters; the runner owns the syntax rules. */
 function requireObservable(body) {
   const { observable } = body;
   if (typeof observable !== 'string' || observable.trim().length === 0) {
@@ -181,7 +181,7 @@ function requireSweep(body) {
 // ── Routes ──────────────────────────────────────────────────────────────────
 
 /**
- * POST /api/circuit/extract — spec §12.3
+ * POST /api/circuit/extract
  * Body: { code }. The runner's response body passes through unchanged.
  */
 router.post('/extract', protect, extractLimiter, catchAsync(async (req, res) => {
@@ -191,7 +191,7 @@ router.post('/extract', protect, extractLimiter, catchAsync(async (req, res) => 
 }));
 
 /**
- * GET /api/circuit/devices — V2 spec §8 (F5): the curated fake IBM devices (name, numQubits, nativeGates,
+ * GET /api/circuit/devices — the curated fake IBM devices (name, numQubits, nativeGates,
  * twoQubitGate, snapshotDate, family). Local data in the runner (no IBM account, no network). Cached here
  * for an hour (and by the client: `Cache-Control`); the first call starts the runner's device lane (~2 s).
  */
@@ -210,27 +210,27 @@ router.get('/devices', protect, devicesLimiter, catchAsync(async (req, res) => {
 }));
 
 /**
- * Analysis routes — spec §12.4–§12.7, plus `/inspect` (V2 spec §4), `/observable`,
- * `/sweep` (V2 spec §7) and `/equivalence` (V2 spec §9). Each
+ * Analysis routes: `/simulate`, `/statevector`, `/noise`, `/optimize`, `/inspect`, `/observable`,
+ * `/sweep` and `/equivalence`. Each
  * `build` validates the body and returns the runner payload with defaults
  * applied. They share the analysis timeout; `/inspect` and `/observable` have their own rate-limit
  * bucket (120/min), the others share 30/min.
  */
 const ANALYSIS_ROUTES = {
-  // §12.4 { code, circuit, shots = 1000, seed? }
+  // { code, circuit, shots = 1000, seed? }
   '/simulate': (body) => withTarget(withSeed({
     code: requireCode(body),
     circuit: requireCircuitName(body),
     shots: intInRange(body, 'shots', 1, MAX_SHOTS, 1000),
   }, optionalSeed(body)), optionalTarget(body)),
 
-  // §12.5 { code, circuit }
+  // { code, circuit }
   '/statevector': (body) => ({
     code: requireCode(body),
     circuit: requireCircuitName(body),
   }),
 
-  // §12.6 { code, circuit, model, p, shots = 1000, seed? }; V2-F5: model 'device' (+ `target`, no `p`)
+  // { code, circuit, model, p, shots = 1000, seed? }; model 'device' (+ `target`, no `p`)
   '/noise': (body) => {
     const model = oneOf(body, 'model', [...NOISE_MODELS, DEVICE_NOISE_MODEL]);
     const target = optionalTarget(body);
@@ -246,27 +246,27 @@ const ANALYSIS_ROUTES = {
     return model === DEVICE_NOISE_MODEL ? withTarget(payload, target) : payload;
   },
 
-  // §12.7 { code, circuit, level = 2 }
+  // { code, circuit, level = 2 }
   '/optimize': (body) => withTarget({
     code: requireCode(body),
     circuit: requireCircuitName(body),
     level: intInRange(body, 'level', 0, 3, 2),
   }, optionalTarget(body)),
 
-  // V2 spec §4.3 (F1, State Inspector) { code, circuit }
+  // State Inspector: { code, circuit }
   '/inspect': (body) => ({
     code: requireCode(body),
     circuit: requireCircuitName(body),
   }),
 
-  // V2 spec §7 (F4) { code, circuit, observable }: ⟨O⟩ of a Pauli observable (exact, ideal)
+  // { code, circuit, observable }: ⟨O⟩ of a Pauli observable (exact, ideal)
   '/observable': (body) => ({
     code: requireCode(body),
     circuit: requireCircuitName(body),
     observable: requireObservable(body),
   }),
 
-  // V2 spec §7 (F4) { code, circuit, observable, parameter, start, stop, points }: ⟨O⟩ against one parameter
+  // { code, circuit, observable, parameter, start, stop, points }: ⟨O⟩ against one parameter
   '/sweep': (body) => ({
     code: requireCode(body),
     circuit: requireCircuitName(body),
@@ -274,7 +274,7 @@ const ANALYSIS_ROUTES = {
     ...requireSweep(body),
   }),
 
-  // V2 spec §9 (F6) { code, circuitA, circuitB }: do two circuits do the same thing? (exact, ≤ 10 qubits;
+  // { code, circuitA, circuitB }: do two circuits do the same thing? (exact, ≤ 10 qubits;
   // the shared analysis bucket, not the interactive one: it is a heavy op that only runs on Check)
   '/equivalence': (body) => ({
     code: requireCode(body),
@@ -290,7 +290,7 @@ for (const [path, build] of Object.entries(ANALYSIS_ROUTES)) {
   const limiter = INTERACTIVE_ROUTES.has(path) ? interactiveLimiter : analyzeLimiter;
   router.post(path, protect, limiter, catchAsync(async (req, res) => {
     const body = bodyOf(req);
-    // Every analysis op accepts `parameterValues` (V2-F4).
+    // Every analysis op accepts `parameterValues`.
     const payload = withParameterValues(build(body), optionalParameterValues(body));
     const data = await callRunner(path, payload, { timeoutMs: runtimeConfig().analyzeTimeoutMs, res });
     res.json(data);

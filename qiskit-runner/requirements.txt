@@ -19,12 +19,12 @@ flask==3.1.3
 # WSGI server – runs Flask in production (multi-worker capable)
 gunicorn==26.2.0
 
-# Fake IBM devices (V2-F5): local snapshots of real chips (topology, native gates,
+# Fake IBM devices: local snapshots of real chips (topology, native gates,
 # measured noise) from `qiskit_ibm_runtime.fake_provider`. Offline: no IBM account,
 # no network. 0.52.1 is the newest release that installs next to qiskit 2.6.2 /
 # qiskit-aer 0.18.2 without moving them. ~28 extra packages, about +74 MB.
 qiskit-ibm-runtime==0.52.1
 
 # Pulled in by qiskit-ibm-runtime (ibm-cloud-sdk-core needs python-dateutil 3.0.x).
-# Pinned explicitly because it moves from 4.0.0 (the pre-F5 image) to 3.0.0.
+# Pinned explicitly because it moves from 4.0.0 (the image before the fake devices were added) to 3.0.0.
 python-dateutil==3.0.0

@@ -1,5 +1,5 @@
 """
-Tests for parameters, ⟨O⟩ and sweeps (``binding.py``, ``observable.py``, V2-F4).
+Tests for parameters, ⟨O⟩ and sweeps (``binding.py``, ``observable.py``).
 
 Run inside the runner image (or any environment with the runner's requirements)::
 
@@ -97,7 +97,7 @@ def run_extract():
     out = run_extraction(BELL)
     check("extract: no parameters → []", out["circuits"][0]["parameters"] == [], str(out)[:200])
     keys = list(out["circuits"][0])
-    check("extract: `parameters` is last, so every V1/V2 field keeps its place",
+    check("extract: `parameters` is last, so every earlier field keeps its place",
           keys == ["name", "qasm", "textDraw", "num_qubits", "num_gates", "framework", "depth", "tCount",
                    "twoQubitGates", "numClbits", "unusedQubits", "hasMeasurements", "ops", "lines",
                    "drawingMap", "creationLine", "diagnostics", "parameters"], str(keys))
@@ -150,7 +150,7 @@ def run_binding():
     check("sweep needs no value for the swept parameter",
           out["success"] and [p["expectation"] for p in out["result"]["points"]] == [1.0, -1.0], str(out))
 
-    # An unbound parameter is a 422 UNBOUND_PARAMETERS on every op (before V2-F4 only /inspect said so)
+    # An unbound parameter is a 422 UNBOUND_PARAMETERS on every op (it used to be only /inspect)
     for op, extra in (("simulate", {"shots": 10}), ("statevector", {}), ("noise", {"model": "readout", "p": 0.1}),
                       ("inspect", {}), ("observable", {"observable": "Z0"}),
                       ("sweep", {"observable": "Z0", "parameter": "a", "start": 0, "stop": 1, "points": 2})):

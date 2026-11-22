@@ -1,17 +1,17 @@
 /**
- * Runtime knobs read from the environment (V2-T, spec T1): timeouts and the Gemini pacing overrides.
+ * Runtime knobs read from the environment: timeouts and the Gemini pacing overrides.
  *
  * Every variable is optional; an unset or empty one keeps today's default. A set one must be a positive
  * integer within [min, max], or the API refuses to start (`validateRuntimeConfig()` at boot, like the
  * required variables in index.js). The values are read once, on first use, and cached.
  *
- * Layering rule (V2 spec §11): runner timeout < Node timeout < extension timeout. At start-up the API reads
+ * Layering rule: runner timeout < Node timeout < extension timeout. At start-up the API reads
  * the runner's own timeouts from its `/health` (`limits`) and warns when a Node timeout is not longer
  * (`checkRunnerLayering()`). `/health` here reports the effective `extractMs`/`analyzeMs`, so the extension can
  * do the same check against its own settings.
  */
 
-/** name → [default, min, max, what it is]. Defaults are the values before V2-T. */
+/** name → [default, min, max, what it is]. Defaults are the values that applied before these variables existed. */
 export const RUNTIME_KNOBS = Object.freeze({
   EXTRACT_TIMEOUT_MS: [8_000, 1_000, 120_000, 'API → runner, /api/circuit/extract (runner EXEC_TIMEOUT is 5 s)'],
   ANALYZE_TIMEOUT_MS: [25_000, 1_000, 600_000, 'API → runner, every analysis op and /devices (runner ANALYZE_TIMEOUT is 20 s)'],

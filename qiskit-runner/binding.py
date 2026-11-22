@@ -1,8 +1,8 @@
 """
-binding — the one parameter binder every analysis op uses (V2 spec §7, "F4")
-============================================================================
+binding — the one parameter binder every analysis op uses
+=========================================================
 
-``bind_parameters(qc, values)`` is the generalised ``inspector._bind`` of V2-F1.
+``bind_parameters(qc, values)`` generalises the binder that ``inspector.py`` first used.
 ``circuit_analyzer.analyze()`` calls it for ``/simulate``, ``/statevector``,
 ``/noise`` and ``/optimize``; ``/inspect``, ``/observable`` and ``/sweep`` call
 it themselves (they need the *unbound* circuit first, to map source lines).
@@ -70,7 +70,7 @@ def bind_parameters(qc, values, keep=()):
 def bind_parameters_many(circuits, values):
     """
     Every circuit of *circuits* bound from the same *values* (the same name gets the
-    same number in each: ``/equivalence``, V2-F6). A circuit without parameters is
+    same number in each: ``/equivalence``). A circuit without parameters is
     returned as is. If values are missing, ONE ``UNBOUND_PARAMETERS`` error lists the
     missing names of all the circuits together (first circuit's order, then new names).
     """

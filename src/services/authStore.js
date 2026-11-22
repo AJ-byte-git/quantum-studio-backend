@@ -1,5 +1,5 @@
 /**
- * Short-lived sign-in records in Redis (V2-AUTH).
+ * Short-lived sign-in records in Redis.
  *
  *   auth:state:<state>  { redirect, nonce?, verifier }   10 min   single use
  *   auth:code:<code>    { accessToken, refreshToken, … }  60 s    single use
