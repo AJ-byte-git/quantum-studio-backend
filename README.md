@@ -3,7 +3,7 @@
 Backend API for the Quantum Studio VS Code extension. A Node.js/Express server that handles authentication (Keycloak), circuit extraction (qiskit-runner), user progress tracking (PostgreSQL), AI chat integration (Google Gemini), and session management (Redis).
 
 **Status**: Active Development  
-**Latest Version**: 1.0.0  
+**Latest Version**: 0.1.0 (preview)  
 **Node.js**: 20 LTS or later  
 **Database**: PostgreSQL 16 (Docker)  
 **Cache**: Redis 7 (Docker)
@@ -508,19 +508,19 @@ Another program is using 5432, 6379, 8080, 5001 or 3000. Stop it, or change the 
 
 - `CONTRIBUTING.md` — Contribution guidelines
 - `BACKEND_ARCHITECTURE.md` — Architecture deep-dive
-- `../quantum-studio/README.md` — Frontend extension
+- [Quantum Studio extension](https://github.com/AJ-byte-git/quantum-studio) — the VS Code extension this backend serves
 
 ---
 
 ## 📞 Support
 
-`TODO(maintainer): confirm a support contact (the previous address, support@quantumstudio.dev, could not be verified).`
+Questions and bug reports: please open an [issue](https://github.com/AJ-byte-git/quantum-studio-backend/issues).
 
 ---
 
 ## 📄 License
 
-`TODO(maintainer): choose a license and add a LICENSE file.`
+[MIT](LICENSE). Copyright (c) 2026 Anirudha Joshi.
 
 ---
 
