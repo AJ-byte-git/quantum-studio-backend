@@ -89,7 +89,7 @@ services:
           # user code. This is Compose's pids_limit: with a deploy.resources block
           # it must be set here. Measured 2026-11-08: idle 15, peak 67 under 4
           # concurrent /noise (an Aer job then ran nproc + 1 threads; 12 CPUs here).
-          # Since V2-T the BLAS/OpenMP/Aer threads follow this cpus quota
+          # The BLAS/OpenMP/Aer threads follow this cpus quota
           # (qiskit-runner/thread_cap.py) and all 16 request threads start at boot:
           # idle 22, peak 30 under 4 concurrent /noise. While a fork bomb holds the
           # cap, other requests get 503 RUNNER_BUSY and the pool recovers afterwards
