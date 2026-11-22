@@ -64,13 +64,14 @@ The backend coordinates between:
 - `equivalence`: do two circuits do the same thing? Exact, up to global phase, ≤ 10 qubits; every `optimize` result also carries a layout-aware self-check ("behaviour preserved")
 - `target` (fake IBM devices): `simulate`, `noise` (model `device`) and `optimize` can run on a **fake IBM device**: a local snapshot of a real chip (its connections, native gates and measured errors) from `qiskit-ibm-runtime`'s `fake_provider`, so you see SWAPs, deeper circuits and noisier results. **No IBM account, no network, no cost.** `GET /devices` lists the 5 curated devices; device runs are limited to 10 qubits (Optimize 15), 14 qubits after routing and 2,000 shots
 - `inspect`: the state after every instruction of a circuit (top amplitudes and per-qubit Bloch vectors), for the extension's step-through State Inspector
-- Per-user rate limits, structured error codes, timeouts for invalid code and slow runs
+- Per-user rate limits, structured error codes, timeouts for invalid code and slow runs (configurable, see [Timeouts and pacing](#timeouts-and-pacing))
+- Runner hardening: each run uses as many threads as the container's CPU quota allows; a fork bomb in user code gets other requests a clean `503 RUNNER_BUSY` and the runner recovers by itself once it is killed; every Python package in the image is pinned (`qiskit-runner/constraints.txt`)
 
 ### AI Chat Integration
 - Context-aware Gemini chat proxy
 - Includes code context, current circuit, learning level
 - Socratic mode for guided learning
-- **Agent mode**: give a goal; Gemini (function calling) edits the active file and verifies the edit with the real runner (extract, simulate, statevector, diagnostics, equivalence) within fixed caps, then returns a proposal the user accepts or rejects in VS Code
+- **Agent mode**: give a goal; Gemini (function calling) edits the active file and verifies the edit with the real runner (extract, simulate, statevector, diagnostics, equivalence) within caps (5 edit attempts, 10 runner calls, 2 minutes by default), then returns a proposal the user accepts or rejects in VS Code
 - The Gemini key travels in the `x-goog-api-key` header (never in a URL); the model is picked from the models the key offers
 - **Privacy**: the active file's text is sent to Google Gemini only when you use Ask or Agent
 
@@ -244,10 +245,10 @@ The API reads `.env` at startup. Restart it after any `.env` change (including t
 
 ```bash
 curl http://localhost:3000/health
-# {"status":"ok","timestamp":"..."}
+# {"status":"ok","timestamp":"...","timeouts":{"extractMs":8000,"analyzeMs":25000}}
 
 curl http://localhost:5001/health
-# {"status":"ok","qiskit":"2.6.2","python":"3.12.16","pool":{"ready":true,"inFlight":0,"max":4,"preloaded":[...]}}
+# {"status":"ok","qiskit":"2.6.2","python":"3.12.16","pool":{"ready":true,"inFlight":0,"max":4,"preloaded":[...],"deviceLane":{...}},"limits":{"execTimeoutS":5,"analyzeTimeoutS":20,"threads":1}}
 ```
 
 Then open the Quantum Studio extension in VS Code and sign in with the user from step 7.
@@ -421,7 +422,26 @@ The API refuses to start without these:
 
 Optional: `CORS_ORIGINS`, a comma-separated list of browser origins allowed to call the API (default: empty, so **no** cross-origin access). The VS Code extension calls the API from Node and doesn't need it. Set it only if a browser app must talk to the API directly.
 
-`KEYCLOAK_CLIENT_SECRET`, `HOST`, `PORT`, `QISKIT_RUNNER_URL` and the `DB_*` variables are also read; see `.env.example`. AI provider keys (e.g. Gemini) are not environment variables: each user stores their own in the extension's Settings, and they are saved encrypted.
+`KEYCLOAK_CLIENT_SECRET`, `HOST`, `PORT`, `QISKIT_RUNNER_URL` and the `DB_*` variables are also read; see `.env.example`. If you change `PORT` or `HOST`, set the extension's `quantumStudio.backendUrl` setting to match. AI provider keys (e.g. Gemini) are not environment variables: each user stores their own in the extension's Settings, and they are saved encrypted.
+
+### Timeouts and pacing
+
+Optional; leave them unset to keep the defaults. Each must be a whole number in the range shown in `.env.example`, or the API refuses to start, and the API logs the effective values once at start-up.
+
+A request passes three layers, and each must wait **longer** than the one behind it, so the inner layer can report what went wrong first: **runner < API < extension**. At start-up the API reads the runner's timeouts from its `/health` and warns if its own are not longer; the extension warns once if its settings are not longer than the API's (which the API's unauthenticated `/health` reports).
+
+| Knob | Where | Default | Controls |
+|---|---|---|---|
+| `EXEC_TIMEOUT` | runner, `docker-compose.yml` | `5` s | Running user code for extraction |
+| `ANALYZE_TIMEOUT` | runner, `docker-compose.yml` | `20` s | One analysis run |
+| `EXTRACT_TIMEOUT_MS` | API, `.env` | `8000` | API → runner, `/api/circuit/extract` |
+| `ANALYZE_TIMEOUT_MS` | API, `.env` | `25000` | API → runner, every analysis route and `/devices` (also the agent's runner calls) |
+| `AGENT_TIMEOUT_MS` | API, `.env` | `120000` | Wall-clock cap of one Agent-mode run |
+| `GEMINI_TIMEOUT_MS` | API, `.env` | `30000` | One Gemini request (Ask and Agent) |
+| `GEMINI_RPM_FLASH_LITE` / `GEMINI_RPM_OTHER` | API, `.env` | `15` / `5` | Assumed Gemini requests per minute (Agent pacing); raise only if your key's tier allows more |
+| `quantumStudio.timeouts.extractMs` | extension setting | `10000` | Extension → API, extraction |
+| `quantumStudio.timeouts.analyzeMs` | extension setting | `30000` | Extension → API, analysis |
+| `quantumStudio.backendUrl` | extension setting | `http://localhost:3000` | Where the extension finds this API |
 
 ### Tuning the Qiskit runner
 
@@ -429,7 +449,18 @@ CPU, memory, qubit caps, runner timeouts and concurrency are set in `docker-comp
 
 `MAX_CONCURRENT_JOBS` (default `4`) is how many requests the runner executes at once. Qiskit is loaded once at start-up and each request runs in a fresh process forked from it. When every slot is busy, a request waits up to 2 seconds, then gets `503 RUNNER_BUSY` with `Retry-After: 1`; the extension treats that as a temporary error. More slots need more CPU and memory: raise `cpus` and `memory` with it.
 
-The container can run at most 256 processes and threads together (`pids` under `deploy.resources.limits`), which stops runaway process creation in user code. The limit counts threads, and each simulation uses about one thread per CPU core, so raise it if you raise `MAX_CONCURRENT_JOBS` or run on a machine with many cores.
+The container can run at most 256 processes and threads together (`pids` under `deploy.resources.limits`), which stops runaway process creation in user code. While user code holds that cap (a fork bomb), other requests get `503 RUNNER_BUSY` at once; the run is killed at its timeout, a sweeper also removes processes that escaped its process group, and the runner recovers by itself (`qiskit-runner/test_forkbomb.py` checks this in a throwaway container).
+
+Simulation libraries (OpenBLAS, OpenMP, Aer) use as many threads as the container's CPU quota allows (`cpus`, rounded up; 1 by default), not one per CPU of the host: with `cpus: "1.0"`, more threads only made runs slower. Set `OMP_NUM_THREADS` under `environment:` to override it. Measured with all V2 features: idle 22 processes and threads, peak 30 under 4 concurrent noise runs.
+
+### Runner dependencies
+
+`qiskit-runner/requirements.txt` names the 6 direct dependencies; `qiskit-runner/constraints.txt` pins **every** package in the image (numpy, scipy, rustworkx, … and pip itself), and the Dockerfile installs with `pip install -r requirements.txt -c constraints.txt`, so a rebuild gets exactly the verified versions. To update a dependency:
+
+1. Change `requirements.txt`, and remove `-c constraints.txt` from the two `pip install` lines in the Dockerfile for one build.
+2. `docker build --network host -t quantum-studio-backend-qiskit-runner ./qiskit-runner`, then run the runner tests (`qiskit-runner/test_*.py`).
+3. Regenerate the lock, keeping its header: `docker run --rm --entrypoint /opt/venv/bin/pip quantum-studio-backend-qiskit-runner freeze --all`.
+4. Put `-c constraints.txt` back and build again; `pip freeze --all` in the new image must equal the file.
 
 ---
 

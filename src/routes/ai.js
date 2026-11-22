@@ -10,7 +10,8 @@ import {
   geminiClient, modelCatalog, pacer as defaultPacer, geminiFailure, redact, defaultModelFrom, RATE_LIMIT_MESSAGE,
 } from '../services/gemini.js';
 import { createKeyStore, noKeyError } from '../services/geminiKeys.js';
-import { createAgentService } from '../services/agent/agentService.js';
+import { createAgentService, AGENT_CAPS } from '../services/agent/agentService.js';
+import { runtimeConfig } from '../config/runtime.js';
 
 /**
  * /api/ai: Ask (`POST /chat`), the model list for Settings (`/models`) and Agent mode (`/agent`, V2-F7).
@@ -77,7 +78,13 @@ export function createAiRouter({
   log = console,
 } = {}) {
   const router = express.Router();
-  const agent = agentService ?? createAgentService({ gemini, catalog, pacer, keyStore, runner, account, log });
+  // V2-T: the run's wall-clock cap and the per-call timeouts come from the environment (src/config/runtime.js).
+  const cfg = runtimeConfig();
+  const agent = agentService ?? createAgentService({
+    gemini, catalog, pacer, keyStore, runner, account, log,
+    caps: { ...AGENT_CAPS, wallClockMs: cfg.agentTimeoutMs },
+    timeouts: { extractMs: cfg.extractTimeoutMs, analyzeMs: cfg.analyzeTimeoutMs, geminiMs: cfg.geminiTimeoutMs },
+  });
 
   /**
    * POST /api/ai/chat (Ask)

@@ -141,10 +141,16 @@ The API binds to loopback by default, so it is reachable only from the same mach
 
 ```javascript
 // Before any request handling (src/index.js)
-const requiredEnv = ['KEYCLOAK_URL', 'KEYCLOAK_REALM', 'KEYCLOAK_CLIENT_ID', 'ENCRYPTION_KEY', 'REDIS_URL'];
+const requiredEnv = ['KEYCLOAK_URL', 'KEYCLOAK_REALM', 'KEYCLOAK_CLIENT_ID', 'ENCRYPTION_KEY', 'SESSION_SECRET', 'REDIS_URL'];
 // plus: DATABASE_URL or DB_HOST
 // Missing -> throws "Missing critical environment variables: ..." and the process exits
+const runtime = validateRuntimeConfig();   // V2-T, src/config/runtime.js: optional timeouts and pacing
+// Invalid -> throws "Invalid environment: EXTRACT_TIMEOUT_MS must be a whole number from 1000 to 120000 (got ...)"
+console.log(describeRuntimeConfig(runtime));   // one line, numbers only
+// After listen(): checkRunnerLayering() reads the runner's /health `limits` and warns when a Node timeout is not longer
 ```
+
+**Runtime knobs** (`src/config/runtime.js`, V2-T; all optional, defaults = the values before V2-T): `EXTRACT_TIMEOUT_MS` 8000 (1000–120000), `ANALYZE_TIMEOUT_MS` 25000 (1000–600000), `AGENT_TIMEOUT_MS` 120000 (10000–1800000, the agent's wall-clock cap), `GEMINI_TIMEOUT_MS` 30000 (1000–300000), `GEMINI_RPM_FLASH_LITE` 15 and `GEMINI_RPM_OTHER` 5 (1–10000, Agent pacing). `runtimeConfig()` reads them once and is used by `circuit.js`, `gemini.js` (default request timeout, `perMinuteLimit`) and `ai.js` (the agent's `caps.wallClockMs` and per-call `timeouts`). **Layering rule**: runner < Node < extension. The unauthenticated `GET /health` reports `timeouts: { extractMs, analyzeMs }` so the extension can check its side.
 
 `ENCRYPTION_KEY` is only checked for presence here. Its format (exactly 64 hex characters) is enforced when a key is first encrypted, in `src/config/encryption.js`.
 
@@ -310,7 +316,7 @@ Validation: code 1–100,000 code points, circuit ^[A-Za-z_][A-Za-z0-9_]*$,
     ↓
 callRunner(path, payload, { timeoutMs, res })
     POST ${QISKIT_RUNNER_URL, default http://localhost:5001}/<op>   (.env.example: http://127.0.0.1:5001)
-    8 s for /extract, 25 s for analysis; aborted if the client disconnects
+    EXTRACT_TIMEOUT_MS (8 s) for /extract, ANALYZE_TIMEOUT_MS (25 s) for analysis and /devices; aborted if the client disconnects
     ├─ connection refused     → 502 RUNNER_UNAVAILABLE
     ├─ runner 503 RUNNER_BUSY → 503 RUNNER_BUSY + Retry-After (passed through; transient)
     ├─ any other runner 5xx   → 502 INTERNAL_ERROR (runner's message passes through)
@@ -342,7 +348,7 @@ callRunner(path, payload, { timeoutMs, res })
 | `devices.py` | The device side of `target`: loading, `GET /devices`, routing with the chip's real topology, the active-qubit reduction, the map, the noise model of the chip's measured errors, the cost guard (Devices, below) |
 | `device_preload.py` | Imported by the device lane's forkserver only: loads the 5 backends once |
 
-Limits (set in `docker-compose.yml`): `MAX_SIM_QUBITS` 20, `MAX_SV_QUBITS` 16, `MAX_CONCURRENT_JOBS` 4, `cpus` 1.0, memory 1 GB, `pids` 256 (processes + threads); optional `MAX_DEVICE_JOBS` (default = `MAX_CONCURRENT_JOBS`: at most this many device jobs at once). The device caps (10 / 14 qubits, 2,000 shots, Optimize 15) are in `device_catalog.py`. Raising a qubit cap roughly doubles the memory needed per extra qubit. The runner is published on `127.0.0.1:5001` only. Image `python:3.12.16-slim` with pinned `qiskit==2.6.2`, `qiskit-aer==0.18.2`, `qiskit-ibm-runtime==0.52.1` (V2-F5: only its offline fake devices are used), `python-dateutil==3.0.0`, `flask==3.1.3`, `gunicorn==26.2.0`.
+Limits (set in `docker-compose.yml`): `MAX_SIM_QUBITS` 20, `MAX_SV_QUBITS` 16, `MAX_CONCURRENT_JOBS` 4, `cpus` 1.0, memory 1 GB, `pids` 256 (processes + threads); optional `MAX_DEVICE_JOBS` (default = `MAX_CONCURRENT_JOBS`: at most this many device jobs at once). The device caps (10 / 14 qubits, 2,000 shots, Optimize 15) are in `device_catalog.py`. Raising a qubit cap roughly doubles the memory needed per extra qubit. The runner is published on `127.0.0.1:5001` only. Image `python:3.12.16-slim` with pinned `qiskit==2.6.2`, `qiskit-aer==0.18.2`, `qiskit-ibm-runtime==0.52.1` (V2-F5: only its offline fake devices are used), `python-dateutil==3.0.0`, `flask==3.1.3`, `gunicorn==26.2.0` (`requirements.txt`); since V2-T **every** package of the venv, transitive ones and pip included, is pinned by `constraints.txt` (`pip install -r requirements.txt -c constraints.txt`; how to update it: README, "Runner dependencies"). `thread_cap.py` sizes the thread pools; `gunicorn_conf.py` starts all request threads at boot.
 
 Build and start (on some networks `docker compose build` hangs at pip because PyPI times out over IPv4; building with host networking avoids it):
 
@@ -350,7 +356,9 @@ Build and start (on some networks `docker compose build` hangs at pip because Py
 docker build --network host -t quantum-studio-backend-qiskit-runner ./qiskit-runner
 docker compose --profile qiskit up -d qiskit-runner
 curl -s localhost:5001/health
-# {"pool":{"inFlight":0,"max":4,"preloaded":["qiskit","qiskit_aer","qiskit.quantum_info","qiskit.transpiler","numpy","sandbox","diagnostics","binding"],"ready":true},
+# {"limits":{"analyzeTimeoutS":20,"execTimeoutS":5,"threads":1},
+#  "pool":{"deviceLane":{"devices":5,"inFlight":0,"max":4,"started":true},"inFlight":0,"max":4,
+#          "preloaded":["qiskit","qiskit_aer","qiskit.quantum_info","qiskit.transpiler","numpy","sandbox","diagnostics","binding"],"ready":true},
 #  "python":"3.12.16","qiskit":"2.6.2","status":"ok"}
 ```
 
@@ -359,7 +367,10 @@ curl -s localhost:5001/health
 Importing Qiskit takes about a second, so the runner does it once instead of in every request:
 
 - **Forkserver.** gunicorn's worker starts a multiprocessing *forkserver* at boot. It imports `PRELOAD_MODULES` once (`qiskit`, `qiskit_aer`, `qiskit.quantum_info`, `qiskit.transpiler`, `numpy`, and the runner's own `sandbox`, `diagnostics` and `binding`; one list in `pool.py`) and stays single-threaded, so forking it is safe.
-- **Two lanes (V2-F5).** The fake devices (`qiskit_ibm_runtime.fake_provider`, ~110 MB once loaded) are *not* preloaded into that forkserver: measured, a forkserver that holds them makes every fork ~3.6 ms slower and every `/extract` job ~7 ms slower (13 → 20 ms), because a fork copies the address space. Device jobs fork from a second **device lane**, a second `multiprocessing.forkserver.ForkServer` instance that preloads the same modules plus `device_preload` (the 5 backends), started on the first device job (or the first `GET /devices`; ~2 s, once) and kept. Both lanes share the job slots, the timeouts and every other rule; `MAX_DEVICE_JOBS` (default = `MAX_CONCURRENT_JOBS`) can cap device jobs at once (`RUNNER_BUSY` beyond it). Idle memory stays at the lean lane's 111 MiB until a device is used (255 MiB after). The lean forkserver, and so `/extract`, is unchanged.
+- **Two lanes (V2-F5).** The fake devices (`qiskit_ibm_runtime.fake_provider`, ~110 MB once loaded) are *not* preloaded into that forkserver: measured, a forkserver that holds them makes every fork ~3.6 ms slower and every `/extract` job ~7 ms slower (13 → 20 ms), because a fork copies the address space. Device jobs fork from a second **device lane**, a second `multiprocessing.forkserver.ForkServer` instance that preloads the same modules plus `device_preload` (the 5 backends), started at boot since V2-T (before: on the first device job) and kept. Both lanes share the job slots, the timeouts and every other rule; `MAX_DEVICE_JOBS` (default = `MAX_CONCURRENT_JOBS`) caps device-lane jobs at once (`RUNNER_BUSY` beyond it). The lean forkserver, and so `/extract`, is unchanged.
+- **Every analysis job uses the device lane (V2-T).** qiskit-ibm-runtime registers transpiler stage plugins, so the first `transpile()` in a process imports the whole package (~1.1 s) while stevedore loads them: every ideal `/simulate`, `/noise`, `/optimize` and `/equivalence` job paid it (Bell `/simulate` p50 1.19 s, against 131 ms in V2-GA). The device lane already has the package imported, so all analysis jobs fork from it, and only `/extract` uses the lean lane. Preloading the package into the lean lane instead was measured too: it fixed `/simulate` but cost +6 ms on every `/extract`. Measured after (1 CPU): Bell `/simulate` 122 ms, `/extract` 14 ms (unchanged), idle 257 MiB (both lanes up).
+- **Thread cap (V2-T).** `thread_cap.apply()` runs in the worker before the forkserver starts and sets `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS` and `MKL_NUM_THREADS` to `ceil(quota / period)` from cgroup `cpu.max` (v1 fallback; no quota or unreadable → 1; an explicit `OMP_NUM_THREADS` wins). The job's stripped environment carries them too (libraries user code loads later), and every `AerSimulator` the runner builds gets `max_parallel_threads`. Before, numpy started one OpenBLAS thread per host CPU and Aer ran one OpenMP thread per host CPU inside a 1-CPU cgroup, which was throttled: 4 concurrent `/noise` peaked at 106 processes + threads and took 11.6 s; after, 30 and 1.1 s. `/health` → `limits.threads`.
+- **Fork bombs and the pids cap (V2-T).** `run()` first checks the cgroup headroom (`pids.max − pids.current` < 16 → `RunnerBusy`, 503), so the forkserver is never asked to fork into EAGAIN (which would kill it); a job that fails to start at the cap is also `503 RUNNER_BUSY`. Job processes run under `SCHED_IDLE`, so a bomb's spinning children cannot starve the request threads (`/health` and the refusals answer in < 0.1 s). A **stray sweeper** thread (started at boot, so it never needs a new thread at the cap) runs after every job and every 10 s and kills each process whose ancestry no longer leads to the worker: orphans re-parented to PID 1, e.g. bomb children that called `os.setsid()` and so escaped `killpg`. It runs only when PID 1 is gunicorn and our parent (never on a host). `gunicorn_conf.py` starts all 16 request threads at worker boot, so taking a connection never needs a new thread. Tested end to end by `test_forkbomb.py` (throwaway container with the compose limits; before V2-T a `setsid` bomb left the runner dead until the container restarted).
 - **One brand-new process per request.** Every job is forked from the forkserver (copy-on-write, ready in milliseconds), handles one request, and exits. A process is never reused, so user code cannot leak globals or monkeypatches into the next request. In the child, `job.py` calls `os.setsid()` (own process group), resets `os.environ` to the stripped environment (`PATH`, `HOME=/tmp`, `PYTHONDONTWRITEBYTECODE`, `PYTHONUNBUFFERED`), makes itself not dumpable, points fd 0/1 at `/dev/null` and fd 2 at a pipe to the parent, then runs the extractor or analyzer.
 - **Result channel.** The child writes one length-prefixed JSON frame to a pipe; the parent parses it with `json.loads` and never unpickles data from a job. The parent reads the pipe *before* waiting for the child (large results cannot deadlock) and stops at the deadline.
 - **Ending a job.** The parent always kills the child's whole process group (`os.killpg`), which also removes anything the user code spawned. Past the timeout the request returns `422 EXECUTION_TIMEOUT`.
@@ -367,7 +378,7 @@ Importing Qiskit takes about a second, so the runner does it once instead of in 
 - **gunicorn layout: 1 worker × 16 threads.** Each worker process would start its own forkserver (Qiskit loaded again), and the semaphore lives inside the process, so one worker makes `MAX_CONCURRENT_JOBS` the limit for the whole container. Threads beyond the 4 running jobs wait for a slot or answer `/health`. With fewer threads, a burst would queue inside gunicorn before reaching the semaphore and wait longer than 2 s. gunicorn runs as `python -m gunicorn` because multiprocessing would otherwise re-run the gunicorn launcher script in every job process. Don't add `--preload`: the forkserver must belong to the worker that uses it.
 - **Self-healing.** If the forkserver dies, the next job starts a new one (about 1 s), and `/health` shows `ready: false` until then. Jobs running at that moment fail with `500 INTERNAL_ERROR` (Node: `502 INTERNAL_ERROR`).
 - **Crashes.** A job killed by a signal (segfault, abort, out-of-memory kill) is caused by the user code: `422 EXECUTION_ERROR` "Your code crashed the Python process (signal 11, segmentation fault)." A job that exits without a result for any other reason is `500 INTERNAL_ERROR`. (V1 answered a segfault with a timeout on hosts that collect core dumps; job processes are not dumpable, so the crash is reported at once.)
-- **`/health` → `pool`**: `ready` (forkserver running and its preload verified), `preloaded` (the modules the forkserver actually imported), `inFlight` (jobs running now), `max` (`MAX_CONCURRENT_JOBS`), `deviceLane` (`started`, `devices` loaded, `inFlight`, `max`; V2-F5).
+- **`/health` → `pool`**: `ready` (forkserver running and its preload verified), `preloaded` (the modules the forkserver actually imported), `inFlight` (jobs running now), `max` (`MAX_CONCURRENT_JOBS`), `deviceLane` (`started`, `devices` loaded, `inFlight`, `max`; V2-F5). **`/health` → `limits`** (V2-T): `execTimeoutS`, `analyzeTimeoutS` (read by Node's layering check) and `threads`.
 
 Measured on the Bell circuit (1 CPU, 2026-11-08): `/extract` p50 15 ms (was 785 ms with a subprocess per request), `/simulate` 1000 shots p50 171 ms (was 900 ms), idle container memory 111 MiB (was 197 MiB), peak under 4 concurrent `/noise` 178 MiB (was 452 MiB).
 
@@ -572,7 +583,7 @@ DELETE /api/ai/agent/:runId    cancel a run
   | 422 | `MODEL_UNAVAILABLE` | Google answers 404 (or "model not found") for the key's model: "Model "…" is no longer available. Choose another in Settings" |
   | 422 | `INVALID_API_KEY` | Google rejected the key (`API_KEY_INVALID`, 401/403) |
   | 400 | `NO_API_KEY` | The user has no Gemini key (same message as before, now with a code) |
-  | 504 / 502 / 502 | `GEMINI_TIMEOUT` / `GEMINI_UNAVAILABLE` / `GEMINI_ERROR` | timeout (30 s) / network / any other Gemini error (message redacted, ≤ 200 chars) |
+  | 504 / 502 / 502 | `GEMINI_TIMEOUT` / `GEMINI_UNAVAILABLE` / `GEMINI_ERROR` | timeout (`GEMINI_TIMEOUT_MS`, 30 s) / network / any other Gemini error (message redacted, ≤ 200 chars) |
 
 - **Model list** (`catalogFromList`): from `models.list` (all pages), keep the models with `generateContent` whose id matches an **allowlist of text-model shapes**: `gemini-<version>-flash-lite|flash|pro` with an optional `-preview` and an optional `-MM-YYYY` suffix, plus the aliases `gemini-flash-latest`, `gemini-flash-lite-latest` and `gemini-pro-latest`. That leaves out embedding, TTS, image, live/audio, transcribe, robotics, computer-use, Gemma and unannounced codename models. An allowlist is used because the list on a real key (2026-11-22) holds about 70 entries of every kind.
   - **Tier hint**: stable Flash and Flash-Lite → `free-likely`; Pro and preview → `paid` (sorted last). Google publishes no fixed free-tier numbers; they vary per project. Late-2026 reports: Flash ≈ 5 requests/min and 20/day, Flash-Lite ≈ 15/min and 500/day; Pro has had no free access since 2026-04-01.
@@ -580,7 +591,7 @@ DELETE /api/ai/agent/:runId    cancel a run
   - Cached per key for 1 h, under a SHA-256 of the key, never the key itself.
   - **Fallback**: when listing fails for a network reason (not an invalid key), the endpoints return a built-in list of current stable Flash-Lite / Flash ids, verified on the user's key during the V2-F7 build (`FALLBACK_MODELS`), with `source: "fallback"`.
 - **Model choice per key**: a key's stored `model` (picked from the dropdown) is used as is; a key with no model uses the recommended one. Agent checks the stored model against the cached list first, so a retired model fails fast with `MODEL_UNAVAILABLE` and no Gemini request.
-- **Free-tier pacing** (`createPacer`): a one-minute sliding window of model calls per key + model, in this process. Assumed limits: 15/min for Flash-Lite, 5/min for anything else. A 429's retry delay blocks that key + model until it is over. Agent waits for a slot (or stops the run if the wait would pass its 120 s); Ask records its calls but never waits.
+- **Free-tier pacing** (`createPacer`): a one-minute sliding window of model calls per key + model, in this process. Assumed limits: 15/min for Flash-Lite, 5/min for anything else (`GEMINI_RPM_FLASH_LITE` / `GEMINI_RPM_OTHER`, V2-T). A 429's retry delay blocks that key + model until it is over. Agent waits for a slot (or stops the run if the wait would pass its wall-clock cap); Ask records its calls but never waits.
 
 #### Ask (`POST /api/ai/chat`)
 
@@ -623,7 +634,7 @@ finalize: if the last edit has no extraction yet, extract it (one runner call) �
 | `get_diagnostics` | — | F3 diagnostics of the latest extraction of the current working copy |
 | `check_equivalence` | `/equivalence` | two circuits of the working copy, or with `compareWithOriginal` the original vs the edited version of one circuit. **How**: one code text runs each version with `exec(compile(<source>, "<original>"/"<edited>", "exec"), <own namespace>)`, with the sources embedded as JSON string literals (valid Python string literals), then binds `qs_original_<name>` / `qs_edited_<name>`. That needs no runner change; it runs in the same sandbox as user code; the circuit name is validated first; the combined text must stay ≤ 100,000 characters (checked live against the real runner) |
 
-**Caps** (F7-2 + the free-tier budget): ≤ 5 `propose_edit` calls (failed ones count), ≤ 10 runner calls, ≤ 120 s wall clock (a timer aborts every in-flight call), ≤ 12 Gemini requests, ≤ 8 tool calls per turn, 1 active run per user. Runner calls are counted in the **same rate-limit buckets as the `/api/circuit` routes** (`accountRunnerCall`: `/extract` in the 300/min one, the rest in the shared 30/min one). A full bucket ends the run. A cap reached ends the run as `unverified` (with the best attempt) or `failed` (no usable attempt).
+**Caps** (F7-2 + the free-tier budget): ≤ 5 `propose_edit` calls (failed ones count), ≤ 10 runner calls, ≤ 120 s wall clock (`AGENT_TIMEOUT_MS`, V2-T; a timer aborts every in-flight call; each runner/Gemini call also keeps the `EXTRACT_TIMEOUT_MS` / `ANALYZE_TIMEOUT_MS` / `GEMINI_TIMEOUT_MS` limit), ≤ 12 Gemini requests, ≤ 8 tool calls per turn, 1 active run per user. Runner calls are counted in the **same rate-limit buckets as the `/api/circuit` routes** (`accountRunnerCall`: `/extract` in the 300/min one, the rest in the shared 30/min one). A full bucket ends the run. A cap reached ends the run as `unverified` (with the best attempt) or `failed` (no usable attempt).
 
 **Verification and statuses**:
 - `succeeded`: the model said `GOAL_MET`, **and** the final working copy extracted without errors after the last edit, **and** no goal check on it failed (the latest result per check counts). An unchanged file can succeed with no proposal ("No changes were needed").
@@ -711,7 +722,9 @@ POST   /api/projects/sync         → Upsert a project
 DELETE /api/projects/:id          → Soft delete
 GET    /api/challenges/daily      → Daily challenge                   (src/routes/challenges.js)
 GET    /api/challenges/streak     → Practice streak
-POST   /api/analytics             → Record a usage event (optional auth, keycloak.checkSso())
+POST   /api/analytics             → Record a usage event. Authenticated only (`protect`): no anonymous events (V2 spec T3).
+                                     Until V2-T it used keycloak.checkSso(), whose `?error=login_required` branch let a
+                                     second request with the same session cookie in without a user; test/analytics.test.js
 ```
 
 ---

@@ -58,6 +58,7 @@ import sys
 
 import numpy as np
 
+import thread_cap
 from binding import bind_parameters
 from device_catalog import MAX_DEVICE_OPTIMIZE_QUBITS, MAX_DEVICE_PROGRAM_QUBITS
 from sandbox import (
@@ -156,7 +157,7 @@ def _device_run(run_qc, name: str, shots: int, what: str, seed):
     active, method = devices.check_cost(routed, name, shots)
     from qiskit_aer import AerSimulator
 
-    sim = AerSimulator(noise_model=devices.noise_model(name, active), method=method)
+    sim = AerSimulator(noise_model=devices.noise_model(name, active), method=method, **thread_cap.aer_options())
     opts = {"shots": shots}
     if seed is not None:
         opts["seed_simulator"] = int(seed)
@@ -181,7 +182,7 @@ def op_simulate(qc, params, limits):
         devices.check_shots(int(params.get("shots", 1000)))
     run_qc, added = _with_measurements(qc)
 
-    sim = AerSimulator()
+    sim = AerSimulator(**thread_cap.aer_options())
     tqc = transpile(run_qc, sim, seed_transpiler=SEED_TRANSPILER)
     opts = _run_options(params)
     result = sim.run(tqc, **opts).result()
@@ -306,8 +307,8 @@ def op_noise(qc, params, limits):
 
     noise_model = _noise_model(model, p)
     opts = _run_options(params)
-    ideal = _counts(AerSimulator().run(tqc, **opts).result())
-    noisy = _counts(AerSimulator(noise_model=noise_model).run(tqc, **opts).result())
+    ideal = _counts(AerSimulator(**thread_cap.aer_options()).run(tqc, **opts).result())
+    noisy = _counts(AerSimulator(noise_model=noise_model, **thread_cap.aer_options()).run(tqc, **opts).result())
 
     return {
         "model": model,
@@ -337,7 +338,7 @@ def _op_noise_device(qc, params):
     devices.check_shots(opts["shots"])
 
     run_qc, added = _with_measurements(qc)
-    ideal = _counts(AerSimulator().run(transpile(run_qc, AerSimulator(), seed_transpiler=SEED_TRANSPILER), **opts).result())
+    ideal = _counts(AerSimulator(**thread_cap.aer_options()).run(transpile(run_qc, AerSimulator(), seed_transpiler=SEED_TRANSPILER), **opts).result())
     noisy, routed, baseline = _device_run(run_qc, name, opts["shots"], "Noise simulation", params.get("seed"))
 
     out = {
