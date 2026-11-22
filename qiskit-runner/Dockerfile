@@ -15,8 +15,9 @@
 #      equivalence.py; every op binds parameterValues through binding.py)
 #   4. Returns structured JSON to the backend API
 #
-# Build:   docker compose build qiskit-runner
-# Run:     docker compose --profile qiskit up qiskit-runner
+# Build:   docker build --network host -t quantum-studio-backend-qiskit-runner ./qiskit-runner
+#          (`docker compose build` can hang at pip where PyPI over IPv4 times out)
+# Run:     docker compose --profile qiskit up -d qiskit-runner
 # ─────────────────────────────────────────────────────────────────────────────
 
 # ── Stage 1: base ─────────────────────────────────────────────────────────────
@@ -32,12 +33,14 @@ FROM base AS builder
 
 WORKDIR /build
 
-COPY requirements.txt .
+COPY requirements.txt constraints.txt ./
 
-# Install into a virtual environment so we can copy it cleanly to the final stage
+# Install into a virtual environment so we can copy it cleanly to the final stage.
+# constraints.txt (V2-T) pins every package, transitive ones (numpy, scipy,
+# rustworkx, …) and pip included, so a rebuild gets the verified versions.
 RUN python -m venv /opt/venv && \
-    /opt/venv/bin/pip install --no-cache-dir --upgrade pip && \
-    /opt/venv/bin/pip install --no-cache-dir -r requirements.txt
+    /opt/venv/bin/pip install --no-cache-dir --upgrade pip -c constraints.txt && \
+    /opt/venv/bin/pip install --no-cache-dir -r requirements.txt -c constraints.txt
 
 # ── Stage 3: runtime ─────────────────────────────────────────────────────────
 FROM base AS runtime
@@ -56,7 +59,8 @@ WORKDIR /app
 
 # Copy application code
 COPY sandbox.py circuit_extractor.py circuit_analyzer.py diagnostics.py drawing_map.py inspector.py \
-     binding.py observable.py equivalence.py device_catalog.py devices.py device_preload.py job.py pool.py ./
+     binding.py observable.py equivalence.py device_catalog.py devices.py device_preload.py job.py pool.py \
+     thread_cap.py gunicorn_conf.py ./
 COPY app.py .
 
 # Byte-compile the runner's modules now. Each job process imports the
@@ -91,7 +95,10 @@ EXPOSE 5001
 #   parent's __main__ *script* in every forked job process; a "-m pkg.__main__"
 #   main is skipped, so a job pays only for its own work.
 # - No --preload: the forkserver must be started by the worker that uses it.
+# - gunicorn_conf.py (V2-T) starts all 16 threads when the worker starts, so a
+#   job that fills the pids cap cannot stop the worker from serving requests.
 CMD ["python", "-m", "gunicorn", \
+     "--config", "/app/gunicorn_conf.py", \
      "--bind", "0.0.0.0:5001", \
      "--worker-class", "gthread", \
      "--workers", "1", \

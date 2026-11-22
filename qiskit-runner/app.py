@@ -21,7 +21,9 @@ HTTP endpoints that the Quantum Studio backend proxies to (spec §12):
 
     GET /health
         Returns: { "status": "ok", "qiskit": "<version>", "python": "<version>",
-                   "pool": { "ready", "preloaded": [...], "inFlight", "max" } }
+                   "pool": { "ready", "preloaded": [...], "inFlight", "max" },
+                   "limits": { "execTimeoutS", "analyzeTimeoutS", "threads" } }
+        (``limits``, V2-T: the Node API reads the timeouts to check that its own are longer)
 
 Error codes → HTTP status: VALIDATION_ERROR 400, CIRCUIT_NOT_FOUND 404,
 PAYLOAD_TOO_LARGE 413, EXECUTION_ERROR / EXECUTION_TIMEOUT /
@@ -42,7 +44,9 @@ Security notes
 - The job process resets its environment to a stripped one. Limits it needs
   (``MAX_SIM_QUBITS``, ``MAX_SV_QUBITS``) travel in the job payload.
 - The Docker container provides the outer isolation layer (memory cap, CPU
-  limit, read-only filesystem).
+  limit, pids limit, read-only filesystem).
+- BLAS / OpenMP / Aer thread pools are sized to the container's CPU quota
+  (``thread_cap.py``, V2-T), not to the host's CPU count.
 - This service should ONLY be reachable from the backend; it is NOT exposed
   to the internet.
 """
@@ -55,7 +59,13 @@ import sys
 import threading
 from importlib.metadata import version as pkg_version
 
-from flask import Flask, jsonify, request
+import thread_cap
+
+# Before anything starts the forkserver (which imports numpy and Aer): their
+# thread pools follow the container's CPU quota, not the host's CPU count (V2-T).
+THREADS = thread_cap.apply()
+
+from flask import Flask, jsonify, request  # noqa: E402 — after the thread cap on purpose
 
 from device_catalog import DEVICE_NAMES, MAX_DEVICE_SHOTS, is_device_name
 from pool import RunnerBusy, WarmPool
@@ -72,7 +82,7 @@ ANALYZE_TIMEOUT = int(os.environ.get("ANALYZE_TIMEOUT", "20"))  # analysis, seco
 MAX_SIM_QUBITS = int(os.environ.get("MAX_SIM_QUBITS", "20"))
 MAX_SV_QUBITS = int(os.environ.get("MAX_SV_QUBITS", "16"))
 MAX_CONCURRENT_JOBS = max(1, int(os.environ.get("MAX_CONCURRENT_JOBS", "4")))
-MAX_DEVICE_JOBS = max(1, int(os.environ.get("MAX_DEVICE_JOBS", str(MAX_CONCURRENT_JOBS))))   # V2-F5: at most this many device jobs at once (a subset of MAX_CONCURRENT_JOBS)
+MAX_DEVICE_JOBS = max(1, int(os.environ.get("MAX_DEVICE_JOBS", str(MAX_CONCURRENT_JOBS))))   # V2-F5: at most this many device-lane jobs at once (a subset of MAX_CONCURRENT_JOBS; since V2-T every analysis job runs there)
 SLOT_WAIT_S = 2   # V2 spec §12 GA-1: wait up to 2s for a job slot, then 503 RUNNER_BUSY
 
 MAX_CODE_CHARS = 100_000
@@ -111,6 +121,7 @@ JOB_ENV = {
     "HOME": "/tmp",
     "PYTHONDONTWRITEBYTECODE": "1",
     "PYTHONUNBUFFERED": "1",
+    **thread_cap.job_env(),   # V2-T: libraries user code loads later (e.g. scipy's OpenBLAS) are capped too
 }
 
 POOL = WarmPool(max_jobs=MAX_CONCURRENT_JOBS, wait_s=SLOT_WAIT_S, env=JOB_ENV, max_device_jobs=MAX_DEVICE_JOBS)
@@ -132,6 +143,8 @@ def _run_job(kind: str, payload, timeout: int, device: bool = False):
     ``device=True`` (V2-F5): the job uses the fake IBM devices, which live in the pool's device lane.
     """
     out = POOL.run(kind, payload, timeout, device=device)
+    if out.busy:
+        raise RunnerBusy()   # V2-T: it could not start at the pids cap; a retry soon will work
     if out.timed_out:
         return 422, {
             "success": False,
@@ -422,6 +435,7 @@ def health():
         "qiskit": QISKIT_VERSION,
         "python": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
         "pool": POOL.health(),
+        "limits": {"execTimeoutS": EXEC_TIMEOUT, "analyzeTimeoutS": ANALYZE_TIMEOUT, "threads": THREADS},
     })
 
 
@@ -486,7 +500,7 @@ def _analysis_route(op: str):
     }
 
     try:
-        status, out, elapsed_ms = _run_job("analyze", payload, ANALYZE_TIMEOUT, device="target" in params)
+        status, out, elapsed_ms = _run_job("analyze", payload, ANALYZE_TIMEOUT, device=True)   # V2-T: every analysis forks from the device lane (pool.py)
     except RunnerBusy:
         return _busy_response()
 

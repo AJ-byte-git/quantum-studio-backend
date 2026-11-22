@@ -63,6 +63,14 @@ def run(result_conn, stderr_conn, kind: str, payload, env: dict):
         #    whole group, including anything the user code spawns.
         os.setsid()
 
+        # Lowest CPU priority (V2-T): a job that spins (e.g. a fork bomb's children) cannot starve
+        # the runner's request threads, so /health and RUNNER_BUSY still answer. Inherited by
+        # anything the user code forks; a lone job still gets the whole CPU.
+        try:
+            os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
+        except (AttributeError, OSError):
+            pass
+
         # 2. The stripped environment (the same one the V1 subprocess got).
         os.environ.clear()
         os.environ.update(env)

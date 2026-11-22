@@ -54,6 +54,7 @@ import math
 
 import numpy as np
 
+import thread_cap
 from sandbox import SandboxError, instruction_lines
 
 MAX_QUBITS = 10
@@ -160,7 +161,7 @@ def _aer_ready(qc):
 
     if qc.num_qubits == 0:   # nothing to simulate: Operator handles it (a 1×1 phase)
         return None, qc
-    sim = AerSimulator(method="unitary", fusion_enable=True, fusion_threshold=1)
+    sim = AerSimulator(method="unitary", fusion_enable=True, fusion_threshold=1, **thread_cap.aer_options())
     work = qc.copy()
     work.save_unitary()
     return sim, transpile(work, sim, optimization_level=0)

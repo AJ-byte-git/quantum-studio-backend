@@ -28,6 +28,34 @@ second, **device lane**: its own ``ForkServer`` that preloads the same modules p
 the timeout rules; the device lane has its own, smaller cap on concurrent jobs (``max_device_jobs``).
 Until a device is used, the runner's idle memory is the lean lane's alone.
 
+Since V2-T **every analysis job uses the device lane** (``app.py``), and ``warm_up()`` starts it at boot,
+so only ``/extract`` forks from the lean lane. Why: qiskit-ibm-runtime registers transpiler stage
+plugins, so the first ``transpile()`` in a process imports the whole package (~1.1 s) while stevedore
+loads them; every ideal ``/simulate``, ``/noise``, ``/optimize`` and ``/equivalence`` job paid that
+(Bell ``/simulate`` 1.19 s). The device lane already has it imported. Measured (1 CPU): Bell
+``/simulate`` 1187 → 122 ms, ``/noise`` GHZ-10 1847 → 236 ms, ``/extract`` unchanged at 14 ms
+(preloading the package into the lean lane instead cost +6 ms per ``/extract``), idle 257 MiB.
+``max_device_jobs`` therefore bounds all analysis jobs (default: the same as ``max_jobs``).
+
+Fork bombs and the pids cap (V2-T)
+----------------------------------
+The container's pids cgroup (docker-compose ``pids: 256``) caps processes + threads. A job that
+fork-bombs fills it, and then *nothing* in the container can fork or start a thread. So:
+
+- ``run()`` checks the cgroup's headroom first (``pids.max`` − ``pids.current``): below
+  ``PIDS_HEADROOM`` it refuses at once with ``RunnerBusy`` (503) instead of asking the forkserver to
+  fork, which would fail with EAGAIN and take the forkserver down. A job that fails to start while
+  the headroom is low is reported the same way (``Outcome.busy``).
+- Job processes run under ``SCHED_IDLE`` (``job.py``), so a bomb's spinning children cannot starve
+  the request threads of the 1 CPU: ``/health`` and the refusals above still answer at once.
+- The timeout kills the job's process group. Children that called ``os.setsid()`` have left that
+  group, so the **stray sweeper** (a thread started with the pool) finishes the job: after every job
+  (and every 10 s) it kills each process whose ancestry no longer leads to this worker process —
+  orphans re-parented to PID 1, the gunicorn master. It only runs when this process is the
+  container's single gunicorn worker (PID 1 is gunicorn and our parent), never on a host.
+- ``gunicorn_conf.py`` starts all request threads when the worker starts, so a full pids cgroup
+  cannot stop gunicorn from taking a connection.
+
 Thread safety: ``run()`` is called from gunicorn's request threads.
 """
 
@@ -77,6 +105,14 @@ STDERR_TAIL_CHARS = 500     # stderr kept for error messages, as in V1
 _STDERR_KEEP_BYTES = 4096   # bytes buffered while reading (the rest is dropped)
 _REAP_TIMEOUT_S = 5.0       # max wait for a killed child's exit status
 _DRAIN_BUDGET_S = 1.0       # max time spent emptying the pipes after the child exited
+
+# V2-T: the container's pids cgroup (cgroup v2, private namespace: Docker's default) and the
+# headroom a new job needs (its process, numpy/Aer threads, a few for gunicorn and the forkservers).
+PIDS_MAX_PATH = "/sys/fs/cgroup/pids.max"
+PIDS_CURRENT_PATH = "/sys/fs/cgroup/pids.current"
+PIDS_HEADROOM = 16
+SWEEP_INTERVAL_S = 10.0     # the stray sweeper also runs this often without a job
+_SWEEP_MAX_ROUNDS = 200     # kill passes per sweep (a bomb forks while it is being killed)
 
 _ctx = multiprocessing.get_context("forkserver")
 _ctx.set_forkserver_preload(list(PRELOAD_MODULES))
@@ -128,7 +164,7 @@ _DEVICE_LANE = _Lane("device", _DeviceProcess, _DEVICE_SERVER)
 
 
 class RunnerBusy(Exception):
-    """No job slot became free within ``wait_s``."""
+    """No job slot became free within ``wait_s``, or the container is at its pids cap (V2-T)."""
 
 
 @dataclass
@@ -138,6 +174,7 @@ class Outcome:
     exitcode: int | None = None   # how the child exited (negative: killed by that signal)
     pool_lost: bool = False       # the forkserver died while the job was running
     start_error: str | None = None
+    busy: bool = False            # V2-T: it could not start because the container is at its pids cap
     stderr: str = ""              # the last STDERR_TAIL_CHARS of the child's fd 2
     elapsed_ms: int = 0
 
@@ -156,11 +193,13 @@ class WarmPool:
         self._device_in_flight = 0
         self._preloaded = None   # list of modules, once the start-up probe has run
         self._device_probe = None   # the device lane's start-up probe result, once it is running (V2-F5)
+        self._sweeper = StraySweeper()   # V2-T: started by warm_up(), in the serving process only
 
     # ── Public API ───────────────────────────────────────────────────────────
 
     def warm_up(self) -> None:
         """Start the forkserver now (not on the first request) and record what it preloaded."""
+        self._sweeper.start()
         out = self._run_child(job.probe, (list(PRELOAD_MODULES),), timeout=120)
         loaded = (out.result or {}).get("preloaded")
         if not isinstance(loaded, list):
@@ -171,6 +210,7 @@ class WarmPool:
         if missing:
             log.warning("Runner pool: forkserver could not preload %s", ", ".join(missing))
         log.info("Runner pool ready in %d ms (preloaded: %s)", out.elapsed_ms, ", ".join(loaded))
+        self._ensure_device_lane()   # V2-T: every analysis job forks from it; start it now, not on the first one
 
     def run(self, kind: str, payload, timeout: float, device: bool = False) -> Outcome:
         """
@@ -178,6 +218,11 @@ class WarmPool:
         ``device=True`` (V2-F5): the job needs the fake IBM devices, so it forks from the device lane
         (started now if this is the first) and counts against ``max_device_jobs`` too.
         """
+        if pids_exhausted():
+            # Something (a fork bomb) holds the pids cap: refuse now rather than make the forkserver
+            # fork into EAGAIN. Its job's timeout ends it; the sweeper removes what escaped.
+            self._sweeper.kick()
+            raise RunnerBusy()
         if device and not self._device_slots.acquire(timeout=self.wait_s):
             raise RunnerBusy()
         try:
@@ -253,10 +298,15 @@ class WarmPool:
                 res_w.close()
                 err_w.close()
         except Exception as exc:  # noqa: BLE001 — forkserver could not be started or reached
-            log.exception("Runner pool: could not start a job process")
+            busy = pids_exhausted()
+            if busy:
+                log.warning("Runner pool: could not start a job process at the pids cap (%s)", exc)
+                self._sweeper.kick()
+            else:
+                log.exception("Runner pool: could not start a job process")
             res_r.close()
             err_r.close()
-            return Outcome(start_error=f"{type(exc).__name__}: {exc}")
+            return Outcome(start_error=f"{type(exc).__name__}: {exc}", busy=busy)
 
         status = None
         try:
@@ -266,12 +316,149 @@ class WarmPool:
             status = _stop(proc, status)
             res_r.close()
             err_r.close()
+            self._sweeper.kick()   # anything the job left outside its process group
         if out.result is None and not out.timed_out and out.exitcode is None \
                 and status is not None and status[0] == "exited":
             out.exitcode = status[1]   # e.g. it wrote an unreadable result, then exited
         if out.pool_lost:
             log.warning("Runner pool: the forkserver died during a job; the next job starts a new one")
         return out
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Pids cap and stray processes (V2-T)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def pids_headroom(max_path: str = PIDS_MAX_PATH, current_path: str = PIDS_CURRENT_PATH):
+    """``pids.max`` − ``pids.current`` of this container's cgroup, or None (no limit, or not readable)."""
+    try:
+        with open(max_path, encoding="ascii") as f:
+            limit = f.read().strip()
+        with open(current_path, encoding="ascii") as f:
+            current = int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+    if not limit.isdigit():
+        return None   # "max"
+    return int(limit) - current
+
+
+def pids_exhausted() -> bool:
+    headroom = pids_headroom()
+    return headroom is not None and headroom < PIDS_HEADROOM
+
+
+def _proc_table() -> dict:
+    """``{pid: (state, ppid)}`` for every process visible in /proc."""
+    table = {}
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat", "rb") as f:
+                data = f.read()
+            fields = data[data.rindex(b")") + 2:].split()
+            table[int(name)] = (fields[0].decode("ascii", "replace"), int(fields[1]))
+        except (OSError, ValueError, IndexError):
+            continue   # exited meanwhile
+    return table
+
+
+def find_strays(table: dict, root: int) -> list:
+    """
+    Processes in *table* whose ancestry reaches PID 1 without passing *root* (the gunicorn worker),
+    i.e. left behind by a finished job. Kept: *root* and its descendants (forkservers, the resource
+    tracker, running jobs and their children), PID 1 itself, processes entered from outside the
+    container (``docker exec``: parent 0), and anything whose parent vanished during the scan.
+    Zombies are skipped (PID 1 reaps them).
+    """
+    keep = {0: True, root: True}
+    strays = []
+    for pid in table:
+        chain = []
+        p = pid
+        while p not in keep:
+            if p == 1:
+                verdict = False
+                break
+            entry = table.get(p)
+            if entry is None:
+                verdict = True   # unknown parent (raced): leave it for the next sweep
+                break
+            chain.append(p)
+            p = entry[1]
+        else:
+            verdict = keep[p]
+        for c in chain:
+            keep[c] = verdict
+        if pid == 1:
+            continue
+        if not keep.get(pid, True) and table[pid][0] not in ("Z", "X"):
+            strays.append(pid)
+    return strays
+
+
+def sweep_strays(root: int | None = None) -> int:
+    """Kill every stray process (``find_strays``), repeating while new ones appear. Returns how many."""
+    root = os.getpid() if root is None else root
+    killed = 0
+    for _ in range(_SWEEP_MAX_ROUNDS):
+        strays = find_strays(_proc_table(), root)
+        if not strays:
+            break
+        for pid in strays:
+            try:
+                os.kill(pid, signal.SIGKILL)
+                killed += 1
+            except (ProcessLookupError, PermissionError):
+                pass
+    return killed
+
+
+def _is_container_worker() -> bool:
+    """True when this is the container's gunicorn worker: PID 1 is gunicorn and our parent."""
+    try:
+        with open("/proc/1/cmdline", "rb") as f:
+            init = f.read()
+    except OSError:
+        return False
+    return os.getppid() == 1 and b"gunicorn" in init
+
+
+class StraySweeper:
+    """
+    A thread that runs ``sweep_strays()`` after every job (``kick()``) and every ``SWEEP_INTERVAL_S``.
+    It is started once, before any job, so it never needs a new thread while the pids cap is full;
+    it does nothing unless ``_is_container_worker()``.
+    """
+
+    def __init__(self):
+        self._event = threading.Event()
+        self._started = False
+        self._lock = threading.Lock()
+
+    def start(self) -> None:
+        with self._lock:
+            if self._started or not _is_container_worker():
+                return
+            self._started = True
+        threading.Thread(target=self._loop, name="stray-sweeper", daemon=True).start()
+
+    def kick(self) -> None:
+        self._event.set()
+
+    def _loop(self) -> None:
+        root = os.getpid()
+        while True:
+            self._event.wait(SWEEP_INTERVAL_S)
+            self._event.clear()
+            try:
+                killed = sweep_strays(root)
+            except Exception:  # noqa: BLE001 — the sweeper must keep running
+                log.exception("Runner pool: stray sweep failed")
+                continue
+            if killed:
+                log.warning("Runner pool: killed %d stray process(es) left behind by a job", killed)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
