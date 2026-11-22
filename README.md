@@ -70,6 +70,9 @@ The backend coordinates between:
 - Context-aware Gemini chat proxy
 - Includes code context, current circuit, learning level
 - Socratic mode for guided learning
+- **Agent mode**: give a goal; Gemini (function calling) edits the active file and verifies the edit with the real runner (extract, simulate, statevector, diagnostics, equivalence) within fixed caps, then returns a proposal the user accepts or rejects in VS Code
+- The Gemini key travels in the `x-goog-api-key` header (never in a URL); the model is picked from the models the key offers
+- **Privacy**: the active file's text is sent to Google Gemini only when you use Ask or Agent
 
 ### User Management
 - User profile creation and updates
@@ -348,7 +351,12 @@ Errors use the envelope `{ "status": "fail" | "error", "error": "...", "code": "
 
 | Endpoint | Method | Auth | Purpose |
 |----------|--------|------|---------|
-| `/api/ai/chat` | POST | JWT | Send message to Gemini |
+| `/api/ai/chat` | POST | JWT | Send message to Gemini (Ask) |
+| `/api/ai/models` | POST | JWT | Models a key being added offers (validates it; never stored) |
+| `/api/ai/models?apiKeyId=` | GET | JWT | Models a saved key offers, and whether its stored model still exists |
+| `/api/ai/agent` | POST | JWT | Start an agent run on a file (one active run per user) |
+| `/api/ai/agent/:runId` | GET | JWT | Poll a run: status, run log, proposal, usage |
+| `/api/ai/agent/:runId` | DELETE | JWT | Cancel a run |
 
 ### User Management
 
@@ -364,6 +372,7 @@ Errors use the envelope `{ "status": "fail" | "error", "error": "...", "code": "
 |----------|--------|------|---------|
 | `/api/api-keys` | GET | JWT | List stored keys |
 | `/api/api-keys` | POST | JWT | Store new key (encrypted) |
+| `/api/api-keys/:id` | PATCH | JWT | Change a key's model |
 | `/api/api-keys/:id` | DELETE | JWT | Delete key |
 
 ### Progress & Practice
