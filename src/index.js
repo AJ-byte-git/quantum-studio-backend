@@ -38,6 +38,16 @@ if (corsOrigins.length > 0) {
 app.use('/api/circuit', express.json({ limit: '1mb' }));
 // Auth bodies are a code or a token (a few KB at most).
 app.use('/api/auth', express.json({ limit: '16kb' }));
+// /api/ai (V2-F7): Agent mode sends the whole active file (up to 100,000 characters, like /api/circuit), and
+// POST /api/ai/models carries a raw API key. A malformed body's parse error can quote the body, so it is replaced
+// by a fixed message before the error handler logs or returns it.
+const aiJson = express.json({ limit: '1mb' });
+app.use('/api/ai', (req, res, next) => aiJson(req, res, (err) => {
+  if (err && err.type === 'entity.parse.failed') {
+    return next(Object.assign(new Error('Malformed JSON in the request body.'), { type: err.type, status: 400 }));
+  }
+  next(err);
+}));
 app.use(express.json());
 
 // ── Boot sequence ──

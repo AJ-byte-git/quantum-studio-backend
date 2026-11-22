@@ -21,13 +21,22 @@ const QISKIT_RUNNER_URL = process.env.QISKIT_RUNNER_URL || 'http://localhost:500
  *   502 INTERNAL_ERROR      runner answered any other 5xx (its message passes through, and
  *                           its code if it sent one) or returned a body that is not valid JSON
  *
+ * `signal` (V2-F7 agent runs) aborts the call too, e.g. when the run is cancelled; that rejects with
+ * 499 CLIENT_CLOSED like a client disconnect.
+ *
  * @param {string} path   runner path, e.g. '/extract'
  * @param {object} payload JSON body
- * @param {{ timeoutMs: number, res?: import('express').Response, method?: 'POST' | 'GET' }} options
+ * @param {{ timeoutMs: number, res?: import('express').Response, method?: 'POST' | 'GET', signal?: AbortSignal }} options
  */
-export async function callRunner(path, payload, { timeoutMs, res, method = 'POST' }) {
+export async function callRunner(path, payload, { timeoutMs, res, method = 'POST', signal }) {
   const controller = new AbortController();
   let abortReason = null;
+
+  const onSignal = () => {
+    abortReason ??= 'client';
+    controller.abort();
+  };
+  if (signal?.aborted) onSignal(); else signal?.addEventListener('abort', onSignal, { once: true });
 
   const timer = setTimeout(() => {
     abortReason ??= 'timeout';
@@ -93,5 +102,6 @@ export async function callRunner(path, payload, { timeoutMs, res, method = 'POST
   } finally {
     clearTimeout(timer);
     res?.off('close', onClose);
+    signal?.removeEventListener('abort', onSignal);
   }
 }
