@@ -1,6 +1,6 @@
 """
-observable — ⟨O⟩ and parameter sweeps (V2 spec §7, "F4")
-========================================================
+observable — ⟨O⟩ and parameter sweeps
+=====================================
 
 ``circuit_analyzer.py`` runs ``op_observable`` for ``POST /observable`` and
 ``op_sweep`` for ``POST /sweep``. Both are **exact and ideal**: the circuit's

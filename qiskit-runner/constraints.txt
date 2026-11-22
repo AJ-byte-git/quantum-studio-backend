@@ -1,5 +1,5 @@
 # ─────────────────────────────────────────────────────────────────────────────
-# qiskit-runner – full dependency lock (pip constraints file, V2-T)
+# qiskit-runner – full dependency lock (pip constraints file)
 #
 # Every package in the runtime venv at an exact version, including the ones
 # requirements.txt does not name (numpy, scipy, rustworkx, …) and pip itself.

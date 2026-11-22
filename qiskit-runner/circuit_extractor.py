@@ -1,6 +1,6 @@
 """
 Quantum Circuit Extractor — Docker Edition
-============================================
+==========================================
 
 Executes user Python code (via ``sandbox``), discovers ``QuantumCircuit``
 objects, and produces for each one:
@@ -9,11 +9,11 @@ objects, and produces for each one:
    circuits using control-flow ops like if_test).
 2. **Qiskit text draw** — ``qc.draw(output='text')``, always accurate, handles
    every circuit type including classical control flow.
-3. **Metrics** — spec §3 / §12.3 (depth, T count, 2-qubit gates, …).
+3. **Metrics** (depth, T count, 2-qubit gates, …).
 4. **Source lines** — ``lines``, the user-code line that produced each
-   instruction (V2 spec §3; ``sandbox.instruction_lines``).
+   instruction (``sandbox.instruction_lines``).
 5. **Drawing map** — ``drawingMap``, the characters of ``textDraw`` each
-   instruction occupies (V2 spec §5; ``drawing_map.py``).
+   instruction occupies (``drawing_map.py``).
 
 ``app.py`` calls ``run_extraction()`` inside a job process forked from the
 warm pool (``pool.py`` / ``job.py``). It can also be run standalone for
@@ -53,15 +53,15 @@ Output Schema
                                        "spans": [ { "row", "colStart", "colEnd" } ] } ] | null
                                                  # 0-based rows/columns of textDraw,
                                                  # end-exclusive, in code points
-                "creationLine":    int | null,   # line of `qc = QuantumCircuit(...)` (V2-F3)
+                "creationLine":    int | null,   # line of `qc = QuantumCircuit(...)`
                 "diagnostics":     [ { "rule", "severity": "error"|"warning"|"info",
                                        "message", "line": int | null, "qubits": [int] } ]
-                                                 # diagnostics.py (V2-F3)
+                                                 # diagnostics.py
                 "parameters":      [ { "name": str } ]
                                                  # the free parameters in Qiskit's order
                                                  # (qc.parameters; ParameterVector elements as
                                                  # "θ[0]", "θ[1]", …), [] when none; at most
-                                                 # MAX_PARAMETERS entries (V2-F4; binding.py)
+                                                 # MAX_PARAMETERS entries (binding.py)
             },
             ...
         ],
@@ -89,9 +89,9 @@ from sandbox import (
 
 def _failure(code: str, message: str, line: int | None = None, rule: str | None = None) -> dict:
     out = {"success": False, "circuits": [], "error": message, "code": code}
-    if line is not None:      # a runtime error in the user's code (V2-F3); never for syntax errors
+    if line is not None:      # a runtime error in the user's code; never for syntax errors
         out["line"] = line
-    if rule is not None:      # which diagnostics rule the error is (V2-F3), e.g. "compose-width"
+    if rule is not None:      # which diagnostics rule the error is, e.g. "compose-width"
         out["rule"] = rule
     return out
 

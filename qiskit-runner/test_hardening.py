@@ -1,5 +1,5 @@
 """
-Tests for the V2-T runner hardening: the thread cap (thread_cap.py), the pids headroom check and the
+Tests for the runner hardening: the thread cap (thread_cap.py), the pids headroom check and the
 stray-process finder (pool.py), and what /health reports.
 
 Run inside the runner image (or any environment with the runner's requirements)::
@@ -125,7 +125,7 @@ def run_app():
     body = resp.get_json()
     check("a job sees the thread variables and runs ≤ cap + 2 threads", resp.status_code == 200 and body["success"],
           f"{resp.status_code} {body}")
-    # Lanes (V2-T): /extract forks from the lean lane (no qiskit_ibm_runtime: cheap forks); every analysis job
+    # Lanes: /extract forks from the lean lane (no qiskit_ibm_runtime: cheap forks); every analysis job
     # forks from the device lane, started at boot, which has it (its transpiler plugins cost ~1.1 s per process).
     health = client.get("/health").get_json()["pool"]
     check("warm_up started the device lane too", health["deviceLane"]["started"], str(health))

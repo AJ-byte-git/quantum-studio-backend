@@ -1,6 +1,6 @@
 """
-devices — fake IBM devices as analysis targets (V2 spec §8, "F5")
-==================================================================
+devices — fake IBM devices as analysis targets
+==============================================
 
 ``simulate``, ``noise`` and ``optimize`` accept ``params["target"]``:
 ``{"type": "device", "name": "<one of device_catalog.DEVICE_NAMES>"}``. This module does the
@@ -28,7 +28,7 @@ Those are the **active physical qubits**. Aer simulates only those anyway; ``com
 the circuit on just those (with the layout re-indexed) so that
 
 - the noise model is built for them only (127-qubit chips: ~0.1 s instead of ~2 s), and
-- the F6 self-check can compare it with the original (a 2^127 matrix is impossible,
+- the Optimize self-check (``equivalence.py``) can compare it with the original (a 2^127 matrix is impossible,
   a 2^k one is fine).
 
 Caps (``device_catalog``): ≤ 10 program qubits, ≤ 14 active qubits and ≤ 2,000 shots for
@@ -286,7 +286,7 @@ def check_shots(shots: int) -> None:
         raise SandboxError("LIMIT_EXCEEDED", f"Device runs are limited to {MAX_DEVICE_SHOTS:,} shots (you asked for {shots:,}).")
 
 
-# Noisy simulation cost on the container's 1 CPU, calibrated in V2-F5 (``v2f5_calibrate*.py``):
+# Noisy simulation cost on the container's 1 CPU, calibrated by timing real runs:
 #   statevector (one noisy trajectory per shot):  shots × gates × (3 µs + 1.2e-8 s × 2^n)
 #       measured 12 qubits 43–49 µs per gate-shot, 14 qubits ~180 µs
 #   density matrix (noise applied exactly; shots only sample):  gates × (1 ms + 3.5e-9 s × 4^n)

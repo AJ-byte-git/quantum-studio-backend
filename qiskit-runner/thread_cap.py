@@ -1,6 +1,6 @@
 """
-thread_cap — size BLAS / OpenMP / Aer thread pools to the container's CPU quota (V2-T)
-=====================================================================================
+thread_cap — size BLAS / OpenMP / Aer thread pools to the container's CPU quota
+===============================================================================
 
 Without a cap, numpy's OpenBLAS starts one thread per *host* CPU when it is
 imported, and Aer's OpenMP uses as many for every simulation. In a 1-CPU

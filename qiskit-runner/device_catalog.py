@@ -1,12 +1,12 @@
 """
-device_catalog — which fake IBM devices the runner offers, and their limits (V2 spec §8, "F5")
-==============================================================================================
+device_catalog — which fake IBM devices the runner offers, and their limits
+===========================================================================
 
 Plain data, no imports of Qiskit: ``app.py`` (the Flask process, which never imports
 Qiskit) validates ``target`` against it, and ``devices.py`` / ``device_preload.py`` load
 the backends it names.
 
-The five devices (decided with the master chat, V2 spec §8.1; each is a local snapshot of a
+The five devices (each is a local snapshot of a
 real chip from ``qiskit_ibm_runtime.fake_provider``: no IBM account, no network):
 
 - a small 5-qubit chip,
@@ -24,7 +24,7 @@ DEVICE_NAMES = (
     "fake_fez",         # 156 qubits, Heron r2, heavy-hex, cz
 )
 
-# Caps with a device target (F5-3, revised after the Phase 0 spike, V2 spec §8.1).
+# Caps with a device target (chosen from timing measurements: a 15-qubit cap was not viable).
 # Noisy simulation costs shots × gates × 2^(active qubits) on 1 CPU: GHZ-15 took ~20 s.
 MAX_DEVICE_PROGRAM_QUBITS = 10   # Simulation and Noise: qubits in the user's circuit
 MAX_DEVICE_ACTIVE_QUBITS = 14    # Simulation and Noise: physical qubits the routed circuit touches

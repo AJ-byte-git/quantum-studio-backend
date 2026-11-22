@@ -1,5 +1,5 @@
 """
-Tests for the device target (V2-F5): ``device_catalog.py``, ``devices.py``, the ``target`` parameter of
+Tests for the device target: ``device_catalog.py``, ``devices.py``, the ``target`` parameter of
 ``/simulate``, ``/noise`` and ``/optimize``, and ``GET /devices``.
 
 Run inside the runner image (or any environment with the runner's requirements)::
@@ -9,7 +9,7 @@ Run inside the runner image (or any environment with the runner's requirements):
 
 Covers: the curated list; target validation and the caps (program qubits, shots, routed width, cost);
 Bell on every device (mostly 00/11, some error, fidelity < 1); routed Optimize with real SWAPs and the
-F6 self-check "preserved" on a 127-qubit device, "changed" for a wrong circuit; the active-qubit reduction
+Optimize self-check "preserved" on a 127-qubit device, "changed" for a wrong circuit; the active-qubit reduction
 checked against the full-width circuit; the noise model of the active qubits only; unusable edges; the
 coordinate fallback; the forkserver preload; and that every ideal result is unchanged.
 """
@@ -232,7 +232,7 @@ def run_limits():
     r = ok("optimize", chain(16), level=1)
     check("Optimize on the ideal simulator with 16 qubits still works", r["after"]["depth"] > 0)
 
-    # routed width: this random 10-qubit circuit touches 15 physical qubits once routed on fake_fez (found by v2f5_find_wide.py)
+    # routed width: this random 10-qubit circuit touches 15 physical qubits once routed on fake_fez (found by searching random circuits)
     wide = HEAD + "from qiskit.circuit.random import random_circuit\nqc = random_circuit(10, 12, max_operands=2, seed=21)\n"
     out = analyze("simulate", wide, shots=100, target=on("fake_fez"))
     check("a 10-qubit circuit that routes onto 15 qubits: LIMIT_EXCEEDED naming the device, 'after routing', the limit (14) and the way out",
@@ -258,7 +258,7 @@ def run_limits():
     check("the density matrix is chosen for few qubits, never above 10; statevector otherwise",
           dev.plan_simulation(200, 5, 2000)[0] == "density_matrix" and dev.plan_simulation(200, 12, 2000)[0] == "statevector"
           and dev.plan_simulation(200, 14, 100)[0] == "statevector")
-    check("calibration anchors (1 CPU, V2-F5): 12 qubits × 337 gates × 1,000 shots ≈ 15 s, 14 qubits × 258 gates × 100 ≈ 5 s",
+    check("calibration anchors (1 CPU): 12 qubits × 337 gates × 1,000 shots ≈ 15 s, 14 qubits × 258 gates × 100 ≈ 5 s",
           12 < dev.estimate_seconds(337, 12, 1000) < 22 and 3 < dev.estimate_seconds(258, 14, 100) < 9,
           f"{dev.estimate_seconds(337, 12, 1000):.1f} {dev.estimate_seconds(258, 14, 100):.1f}")
     check("device caps in the catalog: 10 / 14 / 2,000 / 15",

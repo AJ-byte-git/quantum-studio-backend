@@ -1,5 +1,5 @@
 """
-Tests for diagnostics.py, bodyLines and the runtime-error line (V2-F3).
+Tests for diagnostics.py, bodyLines and the runtime-error line.
 
 Run inside the runner image (or any environment with the runner's requirements)::
 

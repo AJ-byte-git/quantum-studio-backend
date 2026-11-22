@@ -1,5 +1,5 @@
 """
-Fork-bomb resilience test for the qiskit-runner (V2-T; deferred from V2-GA). **Slow** (~1–2 min).
+Fork-bomb resilience test for the qiskit-runner. **Slow** (~1–2 min).
 
 Unlike the other ``test_*.py`` files, this one runs on the **host**: it needs Docker and Python 3.10+
 (standard library only). It never touches the live ``qiskit-runner`` container: it starts a
@@ -10,7 +10,7 @@ read-only root, no-new-privileges), runs the checks against it and removes it::
     python3 qiskit-runner/test_forkbomb.py --image <tag>         # another image
     python3 qiskit-runner/test_forkbomb.py --src qiskit-runner   # mount this source over /app (no rebuild)
 
-What it checks (V2 spec §2.4 item 2, V2_BUILD §4):
+What it checks:
 
 1. A job that fork-bombs (``os.fork()`` in a loop, in every child) drives the container to its pids cap.
 2. **While the cap is held**, other requests get an answer quickly: ``/health`` answers 200, and

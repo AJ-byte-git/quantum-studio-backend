@@ -1,9 +1,9 @@
 import crypto from 'node:crypto';
 
 /**
- * The agent's prompt (V2-F7): the system instruction, the first user turn and the closed tool set.
+ * The agent's prompt: the system instruction, the first user turn and the closed tool set.
  *
- * Guardrails (research §6.0): the file, its comments and every tool result are DATA. The system instruction says
+ * Guardrails (prompt injection): the file, its comments and every tool result are DATA. The system instruction says
  * so, the file sits between per-run random boundary markers it cannot forge, and tool results come back as
  * structured function responses (never as instructions). The model can act only through the seven tools below;
  * there is no shell, network or file-system tool, and any other name is refused by the loop.

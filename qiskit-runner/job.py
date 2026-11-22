@@ -47,7 +47,7 @@ def probe(result_conn, stderr_conn, modules):
     devices = sys.modules.get("devices")
     send_frame(result_conn.fileno(), {
         "preloaded": [m for m in modules if m in sys.modules],
-        "devices": len(getattr(devices, "_backends", {})),   # V2-F5: backends the forkserver loaded
+        "devices": len(getattr(devices, "_backends", {})),   # Backends the forkserver loaded
     })
     os._exit(0)
 
@@ -56,14 +56,14 @@ def run(result_conn, stderr_conn, kind: str, payload, env: dict):
     """
     Run one job: ``kind`` is ``"extract"`` (payload: the source string) or
     ``"analyze"`` (payload: the request dict that circuit_analyzer expects) or
-    ``"devices"`` (no payload: the curated fake devices, V2-F5).
+    ``"devices"`` (no payload: the curated fake devices).
     """
     try:
         # 1. Own session and process group: a timeout in the parent kills the
         #    whole group, including anything the user code spawns.
         os.setsid()
 
-        # Lowest CPU priority (V2-T): a job that spins (e.g. a fork bomb's children) cannot starve
+        # Lowest CPU priority: a job that spins (e.g. a fork bomb's children) cannot starve
         # the runner's request threads, so /health and RUNNER_BUSY still answer. Inherited by
         # anything the user code forks; a lone job still gets the whole CPU.
         try:
@@ -71,7 +71,7 @@ def run(result_conn, stderr_conn, kind: str, payload, env: dict):
         except (AttributeError, OSError):
             pass
 
-        # 2. The stripped environment (the same one the V1 subprocess got).
+        # 2. The stripped environment (the same one the earlier one-subprocess-per-request design used).
         os.environ.clear()
         os.environ.update(env)
 
@@ -82,7 +82,7 @@ def run(result_conn, stderr_conn, kind: str, payload, env: dict):
         _set_not_dumpable()
 
         # User code that uses multiprocessing gets the same default start
-        # method as in the V1 subprocess ("fork" on Linux), not the forkserver.
+        # method as the earlier subprocess design ("fork" on Linux), not the forkserver.
         import multiprocessing
         multiprocessing.set_start_method("fork", force=True)
 

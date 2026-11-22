@@ -3,7 +3,7 @@ import { AppError } from '../middleware/errorHandler.js';
 import { runtimeConfig } from '../config/runtime.js';
 
 /**
- * Gemini client (V2-F7), shared by Ask (`/api/ai/chat`) and Agent (`/api/ai/agent`).
+ * Gemini client, shared by Ask (`/api/ai/chat`) and Agent (`/api/ai/agent`).
  *
  * - The API key goes in the `x-goog-api-key` header, never in a URL, so it cannot end up in a proxy log, a
  *   fetch error or a stack trace. Every message that reaches a log line or an error envelope goes through
@@ -19,12 +19,12 @@ import { runtimeConfig } from '../config/runtime.js';
  */
 
 export const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
-/** The default per-request timeout; the effective one is `GEMINI_TIMEOUT_MS` from the environment (V2-T, src/config/runtime.js). */
+/** The default per-request timeout; the effective one is `GEMINI_TIMEOUT_MS` from the environment (src/config/runtime.js). */
 export const GEMINI_TIMEOUT_MS = 30_000;
 const MAX_MODEL_PAGES = 5;
 
 /**
- * Verified with `models.list` on the user's key on 2026-11-22 (V2-F7 build). Used only when listing fails for a
+ * Verified with `models.list` on the user's key on 2026-11-22. Used only when listing fails for a
  * network reason, and as the default when listing is impossible. Newest stable Flash-Lite first: the free tier
  * allows far more requests per day for Flash-Lite than for Flash.
  */
@@ -271,7 +271,7 @@ export const modelCatalog = createModelCatalog();
 /**
  * Assumed requests per minute (Google publishes no fixed numbers; late-2026 reports: Flash-Lite ≈ 15/min,
  * Flash ≈ 5/min). Anything else is treated like Flash. Overridable with GEMINI_RPM_FLASH_LITE / GEMINI_RPM_OTHER
- * (V2-T, e.g. for a paid tier).
+ * (e.g. for a paid tier).
  */
 export function perMinuteLimit(model, cfg = runtimeConfig()) {
   const id = String(model || '');

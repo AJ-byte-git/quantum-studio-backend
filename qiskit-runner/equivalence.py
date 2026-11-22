@@ -1,8 +1,8 @@
 """
-equivalence — do two circuits do the same thing? (V2 spec §9, "F6")
-===================================================================
+equivalence — do two circuits do the same thing?
+================================================
 
-The reusable API (the Chat agent's ``check_equivalence`` tool, V2-F7, calls it too):
+The reusable API (the Chat agent's ``check_equivalence`` tool calls it too):
 
     compare_circuits(qc_a, qc_b, *, layout_aware=True, pad_idle=False, ...) -> dict
     prepare_for_comparison(qc, lines=None) -> (stripped circuit, number removed)

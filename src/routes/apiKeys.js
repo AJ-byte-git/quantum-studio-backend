@@ -7,7 +7,7 @@ import db from '../config/db.js';
 
 const router = express.Router();
 
-// A Gemini model id as models.list returns it, e.g. "gemini-3.5-flash-lite" (V2-F7: picked from a dropdown).
+// A Gemini model id as models.list returns it, e.g. "gemini-3.5-flash-lite" (the extension picks it from a dropdown).
 const MODEL_ID_RE = /^[a-z0-9][a-z0-9.\-]{0,79}$/;
 
 function optionalModel(model) {
@@ -60,7 +60,7 @@ router.post('/', protect, ensureUser, catchAsync(async (req, res) => {
 }));
 
 /**
- * PATCH /api/api-keys/:id { model } (V2-F7)
+ * PATCH /api/api-keys/:id { model }
  * Change a saved key's model, e.g. when Google retired the stored one. Only the owner's own, active keys.
  */
 router.patch('/:id', protect, ensureUser, catchAsync(async (req, res) => {

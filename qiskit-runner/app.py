@@ -1,8 +1,8 @@
 """
 qiskit-runner — Flask API
-==========================
+=========================
 
-HTTP endpoints that the Quantum Studio backend proxies to (spec §12):
+HTTP endpoints that the Quantum Studio backend proxies to:
 
     POST /extract
         Body:    { "code": "<user python source>" }
@@ -12,10 +12,10 @@ HTTP endpoints that the Quantum Studio backend proxies to (spec §12):
     POST /statevector   { code, circuit, parameterValues? }
     POST /noise         { code, circuit, model, p, shots?, seed?, parameterValues? }
     POST /optimize      { code, circuit, level?, parameterValues? }
-    POST /inspect       { code, circuit, parameterValues? }   (V2 spec §4, inspector.py)
-    POST /observable    { code, circuit, observable, parameterValues? }   (V2 spec §7, observable.py)
+    POST /inspect       { code, circuit, parameterValues? }   (inspector.py)
+    POST /observable    { code, circuit, observable, parameterValues? }   (observable.py)
     POST /sweep         { code, circuit, observable, parameter, start, stop, points, parameterValues? }
-    POST /equivalence   { code, circuitA, circuitB, parameterValues? }   (V2 spec §9, equivalence.py)
+    POST /equivalence   { code, circuitA, circuitB, parameterValues? }   (equivalence.py)
         Success: { success: true, circuit, result, meta: { elapsedMs, qiskit, aer } }
         Failure: { success: false, error, code }        (see circuit_analyzer.py)
 
@@ -23,7 +23,7 @@ HTTP endpoints that the Quantum Studio backend proxies to (spec §12):
         Returns: { "status": "ok", "qiskit": "<version>", "python": "<version>",
                    "pool": { "ready", "preloaded": [...], "inFlight", "max" },
                    "limits": { "execTimeoutS", "analyzeTimeoutS", "threads" } }
-        (``limits``, V2-T: the Node API reads the timeouts to check that its own are longer)
+        (``limits``: the Node API reads the timeouts to check that its own are longer)
 
 Error codes → HTTP status: VALIDATION_ERROR 400, CIRCUIT_NOT_FOUND 404,
 PAYLOAD_TOO_LARGE 413, EXECUTION_ERROR / EXECUTION_TIMEOUT /
@@ -34,7 +34,7 @@ RUNNER_BUSY 503 (with ``Retry-After: 1``), anything else 500 INTERNAL_ERROR.
 Security notes
 --------------
 - User code runs in a **brand-new process** forked from a warm forkserver
-  that has Qiskit imported (``pool.py``, ``job.py``; V2 spec §2.2). Each
+  that has Qiskit imported (``pool.py``, ``job.py``). Each
   process serves one request and exits; it runs in its own process group,
   which is killed when the job ends or times out: ``EXEC_TIMEOUT`` (5s) for
   /extract, ``ANALYZE_TIMEOUT`` (20s) for analysis. Never in-process
@@ -46,7 +46,7 @@ Security notes
 - The Docker container provides the outer isolation layer (memory cap, CPU
   limit, pids limit, read-only filesystem).
 - BLAS / OpenMP / Aer thread pools are sized to the container's CPU quota
-  (``thread_cap.py``, V2-T), not to the host's CPU count.
+  (``thread_cap.py``), not to the host's CPU count.
 - This service should ONLY be reachable from the backend; it is NOT exposed
   to the internet.
 """
@@ -62,7 +62,7 @@ from importlib.metadata import version as pkg_version
 import thread_cap
 
 # Before anything starts the forkserver (which imports numpy and Aer): their
-# thread pools follow the container's CPU quota, not the host's CPU count (V2-T).
+# thread pools follow the container's CPU quota, not the host's CPU count.
 THREADS = thread_cap.apply()
 
 from flask import Flask, jsonify, request  # noqa: E402 — after the thread cap on purpose
@@ -82,26 +82,26 @@ ANALYZE_TIMEOUT = int(os.environ.get("ANALYZE_TIMEOUT", "20"))  # analysis, seco
 MAX_SIM_QUBITS = int(os.environ.get("MAX_SIM_QUBITS", "20"))
 MAX_SV_QUBITS = int(os.environ.get("MAX_SV_QUBITS", "16"))
 MAX_CONCURRENT_JOBS = max(1, int(os.environ.get("MAX_CONCURRENT_JOBS", "4")))
-MAX_DEVICE_JOBS = max(1, int(os.environ.get("MAX_DEVICE_JOBS", str(MAX_CONCURRENT_JOBS))))   # V2-F5: at most this many device-lane jobs at once (a subset of MAX_CONCURRENT_JOBS; since V2-T every analysis job runs there)
-SLOT_WAIT_S = 2   # V2 spec §12 GA-1: wait up to 2s for a job slot, then 503 RUNNER_BUSY
+MAX_DEVICE_JOBS = max(1, int(os.environ.get("MAX_DEVICE_JOBS", str(MAX_CONCURRENT_JOBS))))   # At most this many device-lane jobs at once (a subset of MAX_CONCURRENT_JOBS; every analysis job runs there)
+SLOT_WAIT_S = 2   # wait up to 2s for a job slot, then 503 RUNNER_BUSY
 
 MAX_CODE_CHARS = 100_000
 MAX_SHOTS = 100_000
 MAX_SAFE_INT = 2**53 - 1   # seeds must survive a round trip through JavaScript
-MAX_PARAMETER_VALUES = 1000      # `parameterValues` entries (V2-F1; every analysis op since V2-F4)
+MAX_PARAMETER_VALUES = 1000      # `parameterValues` entries (every analysis op takes them)
 MAX_PARAMETER_NAME_CHARS = 200
-MAX_OBSERVABLE_CHARS = 1000      # /observable and /sweep `observable` (V2-F4; observable.py owns the rest of the rules)
+MAX_OBSERVABLE_CHARS = 1000      # /observable and /sweep `observable` (observable.py owns the rest of the rules)
 MIN_SWEEP_POINTS = 2
 MAX_SWEEP_POINTS = 50
 NOISE_MODELS = ("depolarizing", "bit_flip", "phase_flip", "thermal_relaxation", "readout")
-DEVICE_NOISE_MODEL = "device"   # V2-F5: the chip's measured errors; needs a device target
+DEVICE_NOISE_MODEL = "device"   # The chip's measured errors; needs a device target
 CIRCUIT_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 # Read from package metadata: the Flask process never imports Qiskit itself
 # (only the forkserver and the job processes do).
 QISKIT_VERSION = pkg_version("qiskit")
 AER_VERSION = pkg_version("qiskit-aer")
-IBM_RUNTIME_VERSION = pkg_version("qiskit-ibm-runtime")   # V2-F5: only its fake devices are used (no account, no network)
+IBM_RUNTIME_VERSION = pkg_version("qiskit-ibm-runtime")   # Only its fake devices are used (no account, no network)
 
 STATUS_BY_CODE = {
     "VALIDATION_ERROR": 400,
@@ -112,16 +112,16 @@ STATUS_BY_CODE = {
     "UNSUPPORTED_CIRCUIT": 422,
     "LIMIT_EXCEEDED": 422,
     "NO_CIRCUITS": 422,
-    "UNBOUND_PARAMETERS": 422,   # V2-F1 (/inspect); V2-F4 extends it to every analysis op
+    "UNBOUND_PARAMETERS": 422,   # every analysis op, not only /inspect
 }
 
-# The job process's whole environment (the same stripped set the V1 subprocess got).
+# The job process's whole environment (the same stripped set the earlier one-subprocess-per-request design used).
 JOB_ENV = {
     "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin"),
     "HOME": "/tmp",
     "PYTHONDONTWRITEBYTECODE": "1",
     "PYTHONUNBUFFERED": "1",
-    **thread_cap.job_env(),   # V2-T: libraries user code loads later (e.g. scipy's OpenBLAS) are capped too
+    **thread_cap.job_env(),   # Libraries user code loads later (e.g. scipy's OpenBLAS) are capped too
 }
 
 POOL = WarmPool(max_jobs=MAX_CONCURRENT_JOBS, wait_s=SLOT_WAIT_S, env=JOB_ENV, max_device_jobs=MAX_DEVICE_JOBS)
@@ -140,11 +140,11 @@ def _run_job(kind: str, payload, timeout: int, device: bool = False):
     Run one job in the warm pool. Returns ``(http_status, body, elapsed_ms)``.
     The body is the job's JSON, or a ``{ success: false, error, code }`` object
     for timeouts and crashes. Raises ``RunnerBusy`` when no slot frees up.
-    ``device=True`` (V2-F5): the job uses the fake IBM devices, which live in the pool's device lane.
+    ``device=True``: the job uses the fake IBM devices, which live in the pool's device lane.
     """
     out = POOL.run(kind, payload, timeout, device=device)
     if out.busy:
-        raise RunnerBusy()   # V2-T: it could not start at the pids cap; a retry soon will work
+        raise RunnerBusy()   # It could not start at the pids cap; a retry soon will work
     if out.timed_out:
         return 422, {
             "success": False,
@@ -156,7 +156,7 @@ def _run_job(kind: str, payload, timeout: int, device: bool = False):
     if isinstance(body, dict) and body.get("success") is True:
         return 200, body, out.elapsed_ms
     if isinstance(body, dict) and body.get("code") in STATUS_BY_CODE:
-        # An error may override its code's usual status (V2-F4: the mid-circuit
+        # An error may override its code's usual status (the mid-circuit
         # measurement error is a 422 VALIDATION_ERROR, not a 400).
         status = body.pop("httpStatus", None)
         return (status if status in (400, 422) else STATUS_BY_CODE[body["code"]]), body, out.elapsed_ms
@@ -166,7 +166,7 @@ def _run_job(kind: str, payload, timeout: int, device: bool = False):
     if out.exitcode is not None and out.exitcode < 0:
         # Killed by a signal (segfault, abort, out of memory…): caused by the
         # user code, so a 422 like any other execution error. Deliberate change
-        # from V1, which reported a 500 (or, for a segfault, a timeout).
+        # from the earlier design, which reported a 500 (or, for a segfault, a timeout).
         return 422, {
             "success": False, "error": _crash_message(-out.exitcode), "code": "EXECUTION_ERROR",
         }, out.elapsed_ms
@@ -192,7 +192,7 @@ def _crash_message(signum: int) -> str:
 
 
 def _busy_response(body_extra=None):
-    """503 RUNNER_BUSY (V2 spec §2.2): every job slot stayed taken for SLOT_WAIT_S."""
+    """503 RUNNER_BUSY: every job slot stayed taken for SLOT_WAIT_S."""
     response = jsonify({
         "success": False, **(body_extra or {}),
         "error": "Runner busy, try again.", "code": "RUNNER_BUSY",
@@ -285,7 +285,7 @@ def _one_of(body, field, options):
 
 def _target(body):
     """
-    Optional ``target`` (V2-F5): ``{ "type": "ideal" }`` or absent (today's behaviour) → None;
+    Optional ``target``: ``{ "type": "ideal" }`` or absent (today's behaviour) → None;
     ``{ "type": "device", "name": "<curated device>" }`` → that dict.
     """
     target = body.get("target")
@@ -353,7 +353,7 @@ def _params_optimize(body):
 
 
 def _parameter_values(body):
-    """Optional ``parameterValues``: ``{ "<parameter name>": number }``, accepted by every analysis op (V2-F4)."""
+    """Optional ``parameterValues``: ``{ "<parameter name>": number }``, accepted by every analysis op."""
     values = body.get("parameterValues")
     if values is None:
         return {}
@@ -444,7 +444,7 @@ _DEVICES = None   # the curated list never changes while the process lives
 
 @app.route("/devices", methods=["GET"])
 def devices():
-    """The curated fake IBM devices (V2-F5): name, qubits, native gates, snapshot date. Local data, no network."""
+    """The curated fake IBM devices: name, qubits, native gates, snapshot date. Local data, no network."""
     global _DEVICES
     if _DEVICES is None:
         try:
@@ -460,7 +460,7 @@ def devices():
 @app.route("/extract", methods=["POST"])
 def extract():
     """
-    Extract quantum circuits and their metrics from user code (spec §12.3).
+    Extract quantum circuits and their metrics from user code.
     A job process runs circuit_extractor.run_extraction() on the raw source.
     """
     try:
@@ -500,7 +500,7 @@ def _analysis_route(op: str):
     }
 
     try:
-        status, out, elapsed_ms = _run_job("analyze", payload, ANALYZE_TIMEOUT, device=True)   # V2-T: every analysis forks from the device lane (pool.py)
+        status, out, elapsed_ms = _run_job("analyze", payload, ANALYZE_TIMEOUT, device=True)   # Every analysis forks from the device lane (pool.py)
     except RunnerBusy:
         return _busy_response()
 
@@ -537,25 +537,25 @@ def optimize():
 
 @app.route("/inspect", methods=["POST"])
 def inspect_steps():
-    """Step-through State Inspector (V2 spec §4): every step of the circuit's unitary prefix."""
+    """Step-through State Inspector: every step of the circuit's unitary prefix."""
     return _analysis_route("inspect")
 
 
 @app.route("/observable", methods=["POST"])
 def observable():
-    """⟨O⟩ for a Pauli observable on the (parameter-bound) circuit (V2 spec §7)."""
+    """⟨O⟩ for a Pauli observable on the (parameter-bound) circuit."""
     return _analysis_route("observable")
 
 
 @app.route("/sweep", methods=["POST"])
 def sweep():
-    """⟨O⟩ against one parameter (V2 spec §7)."""
+    """⟨O⟩ against one parameter."""
     return _analysis_route("sweep")
 
 
 @app.route("/equivalence", methods=["POST"])
 def equivalence():
-    """Do two circuits do the same thing? Exact, up to global phase, ≤ 10 qubits (V2 spec §9)."""
+    """Do two circuits do the same thing? Exact, up to global phase, ≤ 10 qubits."""
     return _analysis_route("equivalence")
 
 

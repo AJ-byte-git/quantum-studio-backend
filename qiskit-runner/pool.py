@@ -1,6 +1,6 @@
 """
-pool — warm job pool for the qiskit-runner (V2 spec §2.2)
-=========================================================
+pool — warm job pool for the qiskit-runner
+==========================================
 
 Execution model
 ---------------
@@ -18,7 +18,7 @@ Execution model
 - If the forkserver dies, ``Process.start()`` starts a new one for the next
   job. Jobs in flight at that moment fail (``Outcome.pool_lost``).
 
-Two lanes (V2-F5)
+Two lanes
 -----------------
 The fake IBM devices (``qiskit_ibm_runtime.fake_provider``, ~110 MB once loaded) are **not** in the
 forkserver above: measured, a forkserver that holds them makes every fork ~3.6 ms slower and every
@@ -28,7 +28,7 @@ second, **device lane**: its own ``ForkServer`` that preloads the same modules p
 the timeout rules; the device lane has its own, smaller cap on concurrent jobs (``max_device_jobs``).
 Until a device is used, the runner's idle memory is the lean lane's alone.
 
-Since V2-T **every analysis job uses the device lane** (``app.py``), and ``warm_up()`` starts it at boot,
+**Every analysis job uses the device lane** (``app.py``), and ``warm_up()`` starts it at boot,
 so only ``/extract`` forks from the lean lane. Why: qiskit-ibm-runtime registers transpiler stage
 plugins, so the first ``transpile()`` in a process imports the whole package (~1.1 s) while stevedore
 loads them; every ideal ``/simulate``, ``/noise``, ``/optimize`` and ``/equivalence`` job paid that
@@ -37,7 +37,7 @@ loads them; every ideal ``/simulate``, ``/noise``, ``/optimize`` and ``/equivale
 (preloading the package into the lean lane instead cost +6 ms per ``/extract``), idle 257 MiB.
 ``max_device_jobs`` therefore bounds all analysis jobs (default: the same as ``max_jobs``).
 
-Fork bombs and the pids cap (V2-T)
+Fork bombs and the pids cap
 ----------------------------------
 The container's pids cgroup (docker-compose ``pids: 256``) caps processes + threads. A job that
 fork-bombs fills it, and then *nothing* in the container can fork or start a thread. So:
@@ -81,7 +81,7 @@ log = logging.getLogger("gunicorn.error")
 
 # Imported once by the forkserver and inherited by every job process. Keep
 # this the only list.
-# "sandbox", "diagnostics" (V2-F3) and "binding" (V2-F4) are the runner's own modules that every
+# "sandbox", "diagnostics" and "binding" are the runner's own modules that every
 # /extract job needs: importing them once here keeps the diagnostics' import
 # cost (~0.5 ms) out of each request. Importing them patches nothing; the line
 # tracking is only installed inside a job (sandbox.install_line_tracking).
@@ -93,20 +93,20 @@ PRELOAD_MODULES = (
     "numpy",
     "sandbox",
     "diagnostics",
-    "binding",   # V2-F4: /extract lists each circuit's parameters through it
+    "binding",   # /extract lists each circuit's parameters through it
 )
 
-# What the device lane's forkserver preloads (V2-F5): the same, plus `device_preload`, which imports
+# What the device lane's forkserver preloads: the same, plus `device_preload`, which imports
 # qiskit_ibm_runtime.fake_provider and loads the 5 curated fake devices (~110 MB, shared copy-on-write
 # by the device jobs). It never fails the forkserver: devices.py loads lazily if this could not.
 DEVICE_PRELOAD_MODULES = PRELOAD_MODULES + ("device_preload",)
 
-STDERR_TAIL_CHARS = 500     # stderr kept for error messages, as in V1
+STDERR_TAIL_CHARS = 500     # stderr kept for error messages
 _STDERR_KEEP_BYTES = 4096   # bytes buffered while reading (the rest is dropped)
 _REAP_TIMEOUT_S = 5.0       # max wait for a killed child's exit status
 _DRAIN_BUDGET_S = 1.0       # max time spent emptying the pipes after the child exited
 
-# V2-T: the container's pids cgroup (cgroup v2, private namespace: Docker's default) and the
+# The container's pids cgroup (cgroup v2, private namespace: Docker's default) and the
 # headroom a new job needs (its process, numpy/Aer threads, a few for gunicorn and the forkservers).
 PIDS_MAX_PATH = "/sys/fs/cgroup/pids.max"
 PIDS_CURRENT_PATH = "/sys/fs/cgroup/pids.current"
@@ -164,7 +164,7 @@ _DEVICE_LANE = _Lane("device", _DeviceProcess, _DEVICE_SERVER)
 
 
 class RunnerBusy(Exception):
-    """No job slot became free within ``wait_s``, or the container is at its pids cap (V2-T)."""
+    """No job slot became free within ``wait_s``, or the container is at its pids cap."""
 
 
 @dataclass
@@ -174,7 +174,7 @@ class Outcome:
     exitcode: int | None = None   # how the child exited (negative: killed by that signal)
     pool_lost: bool = False       # the forkserver died while the job was running
     start_error: str | None = None
-    busy: bool = False            # V2-T: it could not start because the container is at its pids cap
+    busy: bool = False            # It could not start because the container is at its pids cap
     stderr: str = ""              # the last STDERR_TAIL_CHARS of the child's fd 2
     elapsed_ms: int = 0
 
@@ -186,14 +186,14 @@ class WarmPool:
         self._env = dict(env)
         self._slots = threading.BoundedSemaphore(max_jobs)
         self.max_device_jobs = max(1, min(max_jobs, max_device_jobs if max_device_jobs else max_jobs))
-        self._device_slots = threading.BoundedSemaphore(self.max_device_jobs)   # V2-F5: device jobs at once
+        self._device_slots = threading.BoundedSemaphore(self.max_device_jobs)   # Device jobs at once
         self._lock = threading.Lock()
         self._device_lock = threading.Lock()     # starting the device lane
         self._in_flight = 0
         self._device_in_flight = 0
         self._preloaded = None   # list of modules, once the start-up probe has run
-        self._device_probe = None   # the device lane's start-up probe result, once it is running (V2-F5)
-        self._sweeper = StraySweeper()   # V2-T: started by warm_up(), in the serving process only
+        self._device_probe = None   # the device lane's start-up probe result, once it is running
+        self._sweeper = StraySweeper()   # Started by warm_up(), in the serving process only
 
     # ── Public API ───────────────────────────────────────────────────────────
 
@@ -210,12 +210,12 @@ class WarmPool:
         if missing:
             log.warning("Runner pool: forkserver could not preload %s", ", ".join(missing))
         log.info("Runner pool ready in %d ms (preloaded: %s)", out.elapsed_ms, ", ".join(loaded))
-        self._ensure_device_lane()   # V2-T: every analysis job forks from it; start it now, not on the first one
+        self._ensure_device_lane()   # Every analysis job forks from it; start it now, not on the first one
 
     def run(self, kind: str, payload, timeout: float, device: bool = False) -> Outcome:
         """
         Run one job in a fresh process. Raises ``RunnerBusy`` when no slot frees up in time.
-        ``device=True`` (V2-F5): the job needs the fake IBM devices, so it forks from the device lane
+        ``device=True``: the job needs the fake IBM devices, so it forks from the device lane
         (started now if this is the first) and counts against ``max_device_jobs`` too.
         """
         if pids_exhausted():
@@ -272,7 +272,7 @@ class WarmPool:
             "preloaded": list(self._preloaded or []),
             "inFlight": in_flight,
             "max": self.max_jobs,
-            # V2-F5: the device lane starts on the first device job; `devices` = backends it loaded
+            # The device lane starts on the first device job; `devices` = backends it loaded
             "deviceLane": {
                 "started": probe is not None and _forkserver_alive(_DEVICE_SERVER),
                 "devices": (probe or {}).get("devices", 0),
@@ -287,7 +287,7 @@ class WarmPool:
         res_r, res_w = _ctx.Pipe(duplex=False)
         err_r, err_w = _ctx.Pipe(duplex=False)
         proc = lane.process_class(target=target, args=(res_w, err_w, *args), name="runner-job")
-        # The deadline covers process start-up too, as the V1 subprocess timeout did.
+        # The deadline covers process start-up too, as the old per-request subprocess timeout did.
         started = time.monotonic()
         deadline = started + timeout
         try:
@@ -326,7 +326,7 @@ class WarmPool:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Pids cap and stray processes (V2-T)
+# Pids cap and stray processes
 # ─────────────────────────────────────────────────────────────────────────────
 
 def pids_headroom(max_path: str = PIDS_MAX_PATH, current_path: str = PIDS_CURRENT_PATH):

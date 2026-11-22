@@ -1,6 +1,6 @@
 """
 sandbox — shared helpers for the qiskit-runner subprocess scripts
-==================================================================
+=================================================================
 
 Used by ``circuit_extractor.py`` (``/extract``) and ``circuit_analyzer.py``
 (``/simulate``, ``/statevector``, ``/noise``, ``/optimize``, ``/inspect``). Both run in a
@@ -17,10 +17,10 @@ Responsibilities
 - ``run_user_code()``   execute the user's source in a fresh namespace and turn
   every failure into a ``SandboxError`` with a machine-readable code.
 - ``find_circuits()`` / ``get_circuit()``  locate ``QuantumCircuit`` variables.
-- ``circuit_stats()``   the metric definitions from spec §3 / §12.3.
+- ``circuit_stats()``   the metric definitions.
 - ``install_line_tracking()`` / ``instruction_lines()``  the source line that
-  produced each instruction (V2 spec §3, "GB"), including the instructions
-  inside control-flow blocks (``bodyLines``, V2-F3); see the section below.
+  produced each instruction, including the instructions
+  inside control-flow blocks (``bodyLines``); see the section below.
 """
 
 import functools
@@ -39,22 +39,22 @@ from qiskit.circuit.quantumcircuit import _OuterCircuitScopeInterface
 
 USER_FILENAME = "<user_code>"
 
-# Operations that are not counted as "gates" (spec §3, Monitor "Gates")
+# Operations that are not counted as "gates" (Monitor "Gates")
 NON_GATE_OPS = {"measure", "barrier", "reset", "delay"}
 
 
 class SandboxError(Exception):
-    """A failure with an error code from spec §12.2."""
+    """A failure with an error code (see ``STATUS_BY_CODE`` in ``app.py``)."""
 
     def __init__(self, code: str, message: str, line: int | None = None, rule: str | None = None,
                  parameters: list | None = None, status: int | None = None):
         super().__init__(message)
         self.code = code
         self.message = message
-        self.line = line   # 1-based line of a runtime error in the user's code (V2-F3)
-        self.rule = rule   # diagnostics rule id of the error, e.g. "compose-width" (V2-F3)
-        self.parameters = parameters   # UNBOUND_PARAMETERS: the unbound parameter names (V2-F1)
-        self.status = status   # HTTP status override for this error (V2-F4: 422 VALIDATION_ERROR for a mid-circuit measurement)
+        self.line = line   # 1-based line of a runtime error in the user's code
+        self.rule = rule   # diagnostics rule id of the error, e.g. "compose-width"
+        self.parameters = parameters   # UNBOUND_PARAMETERS: the unbound parameter names
+        self.status = status   # HTTP status override for this error (422 VALIDATION_ERROR for a mid-circuit measurement)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -69,7 +69,7 @@ def isolate_stdio(stderr_fd: int):
     point fd 0 and fd 1 at /dev/null, so nothing the user code does, including
     writes from C extensions or ``os.write(1, …)``, reaches anything. fd 2
     becomes *stderr_fd*, the parent's pipe, so crashes still reach ``app.py``
-    for diagnostics (as with the V1 subprocess) instead of the container log.
+    for diagnostics (as with the earlier subprocess design) instead of the container log.
     """
     sys.stdout.flush()
     sys.stderr.flush()
@@ -118,7 +118,7 @@ _APPEND_WIDTH_RE = re.compile(r"qubit\((\d+)\)/clbit\((\d+)\) arguments does not
 def _friendly_circuit_error(exc: BaseException):
     """
     A plain-English message for the Qiskit width errors that ``compose`` /
-    ``append`` raise, or ``None`` for any other exception (V2-F3, rule
+    ``append`` raise, or ``None`` for any other exception (rule
     ``compose-width``). The widths come from the arguments of the Qiskit frame
     that raised, so the message does not depend on Qiskit's own wording.
     """
@@ -197,7 +197,7 @@ def run_user_code(code: str, track_lines: bool = False) -> dict:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Source-line instrumentation (V2 spec §3, "GB")
+# Source-line instrumentation
 # ─────────────────────────────────────────────────────────────────────────────
 #
 # Where instructions enter a circuit in Qiskit 2.6.2 (verified against the
@@ -216,7 +216,7 @@ def run_user_code(code: str, track_lines: bool = False) -> dict:
 #   used inside a builder scope); their lines are recorded per block (side
 #   table _BLOCKS, parallel to the block's instructions; the block has __slots__
 #   and no weakref) and handed to the body circuit when the block is built, so
-#   `instruction_lines()` can give `bodyLines` (V2-F3). Nested blocks work the
+#   `instruction_lines()` can give `bodyLines`. Nested blocks work the
 #   same way: the inner op is appended to the outer block when its `with` exits.
 # - _OuterCircuitScopeInterface.extend: compose() of a QuantumCircuit copies
 #   the instructions in bulk (CircuitData.native_extend), bypassing _append.
@@ -594,7 +594,7 @@ def _tracked_init(self, *args, **kwargs):
                 track.library = True
                 track.created = _origin(f)
             elif f is not None:
-                track.created = _origin(f)    # `qc = QuantumCircuit(...)` (V2-F3: creationLine)
+                track.created = _origin(f)    # `qc = QuantumCircuit(...)` (creationLine)
         except Exception:  # noqa: BLE001
             _tracking_failed()
 
@@ -796,7 +796,7 @@ def ops_dict(qc: QuantumCircuit) -> dict:
 
 
 def circuit_stats(qc: QuantumCircuit) -> dict:
-    """Metric definitions exactly as spec §3 / §12.3."""
+    """Metric definitions: depth, T count, two-qubit gates, …"""
     ops = ops_dict(qc)
 
     used = set()

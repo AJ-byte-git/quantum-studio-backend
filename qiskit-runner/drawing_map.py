@@ -1,9 +1,8 @@
 """
 drawing_map — which characters of Qiskit's text drawing belong to which instruction
-====================================================================================
+===================================================================================
 
-Used by ``circuit_extractor.py`` for the ``drawingMap`` field of ``/extract``
-(V2 spec §5, "F2"). ``draw_with_map(qc)`` returns the same text as
+Used by ``circuit_extractor.py`` for the ``drawingMap`` field of ``/extract``. ``draw_with_map(qc)`` returns the same text as
 ``str(qc.draw(output="text"))`` together with::
 
     [ { "index": i, "spans": [ { "row", "colStart", "colEnd" }, ... ] }, ... ]
@@ -333,7 +332,7 @@ def draw_with_map(qc):
     except Exception:  # noqa: BLE001
         if recorder is None:
             return None, None
-        # Draw once more without the recorder, exactly as before V2: the
+        # Draw once more without the recorder, so the drawing is plain Qiskit output: the
         # recorder must never cost the user their drawing.
         try:
             return str(qc.draw(output="text")), None
