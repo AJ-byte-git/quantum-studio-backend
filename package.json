@@ -1,15 +1,27 @@
 {
   "name": "quantum-studio-backend",
-  "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
-  "directories": {
-    "doc": "docs",
-    "test": "tests"
+  "version": "0.1.0",
+  "description": "Self-hosted API for the Quantum Studio VS Code extension: Keycloak sign-in, a sandboxed Qiskit runner, progress storage and Gemini chat.",
+  "main": "src/index.js",
+  "keywords": [
+    "qiskit",
+    "quantum",
+    "quantum-computing",
+    "express",
+    "keycloak",
+    "vscode-extension"
+  ],
+  "author": "Anirudha Joshi",
+  "license": "MIT",
+  "private": true,
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/AJ-byte-git/quantum-studio-backend.git"
   },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
+  "bugs": {
+    "url": "https://github.com/AJ-byte-git/quantum-studio-backend/issues"
+  },
+  "homepage": "https://github.com/AJ-byte-git/quantum-studio-backend#readme",
   "type": "module",
   "engines": {
     "node": ">=20"

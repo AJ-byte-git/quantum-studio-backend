@@ -125,7 +125,7 @@ Knex (`src/config/db.js`) does not connect at boot; the pool opens its first con
 /api/circuit/*      → Extract + analyze (qiskit-runner)
 ```
 
-(`src/routes/announcements.js` exists but is not mounted. It is dead code: the `announcements` table was dropped on purpose by `20260505_drop_announcements.js` and is not recreated, and the route queries columns, such as `content` and `target_role`, that no migration ever created.)
+(There is no `/api/announcements` route. An unmounted `announcements.js` was removed: the `announcements` table was dropped on purpose by `20260505_drop_announcements.js` and is not recreated.)
 
 ### Listening Address
 
@@ -1042,7 +1042,7 @@ Redis holds sessions and the short-lived `auth:state:*` / `auth:code:*` sign-in 
 - **CONTRIBUTING.md** — Contribution guidelines
 - **.env.example** — Every environment variable, with placeholders
 - **docker-compose.yml** — PostgreSQL, Redis, Keycloak, qiskit-runner (all bound to `127.0.0.1`)
-- **../quantum-studio/FRONTEND_ARCHITECTURE.md** — The VS Code extension
+- **[FRONTEND_ARCHITECTURE.md](https://github.com/AJ-byte-git/quantum-studio/blob/main/FRONTEND_ARCHITECTURE.md)** — The VS Code extension
 - Maintainers' planning documents (not in this repository): `docs/planning/UI_DESIGN_SPEC.md` (UI and API specification)
 
 ---
