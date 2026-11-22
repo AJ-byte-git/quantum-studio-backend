@@ -32,6 +32,8 @@ export const AGENT_CAPS = Object.freeze({
   toolCallsPerTurn: 8,
 });
 export const RUN_TTL_MS = 15 * 60 * 1000;
+/** Per-call limits inside a run (each is also cut to the run's remaining time). ai.js passes the env values (V2-T). */
+export const DEFAULT_TOOL_TIMEOUTS = Object.freeze({ extractMs: 8_000, analyzeMs: 25_000, geminiMs: 30_000 });
 const TERMINAL = new Set(['succeeded', 'unverified', 'failed', 'cancelled']);
 const MAX_STEPS = 80;
 
@@ -56,9 +58,10 @@ const sha256 = (s) => crypto.createHash('sha256').update(s, 'utf8').digest('hex'
  * @param {object} deps.keyStore      `{ pickKey(userId, apiKeyId) → { id, label, model, secret }, incrementUsage(id, n) }`
  * @param {Function} deps.runner      `(path, payload, { signal, timeoutMs }) → data` (callRunner)
  * @param {Function} deps.account     `(sub, path) → void`; throws 429 RATE_LIMITED when the shared bucket is full
+ * @param {object} [deps.timeouts]    `{ extractMs, analyzeMs, geminiMs }` per call (DEFAULT_TOOL_TIMEOUTS; V2-T env values from ai.js)
  * @param {object} [deps.log]         console-like; every line goes through redact()
  */
-export function createAgentService({ gemini, catalog, pacer, keyStore, runner, account, log = console, now = () => Date.now(), caps = AGENT_CAPS, ttlMs = RUN_TTL_MS }) {
+export function createAgentService({ gemini, catalog, pacer, keyStore, runner, account, log = console, now = () => Date.now(), caps = AGENT_CAPS, ttlMs = RUN_TTL_MS, timeouts = DEFAULT_TOOL_TIMEOUTS }) {
   const runs = new Map();
   const activeByUser = new Map();
 
@@ -225,7 +228,7 @@ export function createAgentService({ gemini, catalog, pacer, keyStore, runner, a
           throw new StopRun(null);
         }
         if (signal.aborted) throw new StopRun(null);
-        const res = await gemini.generate({ secret: key.secret, model, body: body(), signal, timeoutMs: Math.min(30_000, Math.max(1000, deadline - now())) });
+        const res = await gemini.generate({ secret: key.secret, model, body: body(), signal, timeoutMs: Math.min(timeouts.geminiMs, Math.max(1000, deadline - now())) });
         if (res.aborted || signal.aborted) throw new StopRun(null);
         run.usage.modelCalls++;
         // Like Ask: the key's usage_count counts the requests Gemini answered.
@@ -309,7 +312,7 @@ export function createAgentService({ gemini, catalog, pacer, keyStore, runner, a
     if (run.usage.runnerCalls >= caps.runnerCalls) throw new StopRun(capMessage('runner'));
     await account(run.sub, path);
     run.usage.runnerCalls++;
-    const timeoutMs = Math.max(1000, Math.min(path === '/extract' ? 8_000 : 25_000, deadline - now()));
+    const timeoutMs = Math.max(1000, Math.min(path === '/extract' ? timeouts.extractMs : timeouts.analyzeMs, deadline - now()));
     try {
       return await runner(path, payload, { signal: run.controller.signal, timeoutMs });
     } catch (err) {

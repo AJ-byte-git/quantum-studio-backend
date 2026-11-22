@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { AppError } from '../middleware/errorHandler.js';
+import { runtimeConfig } from '../config/runtime.js';
 
 /**
  * Gemini client (V2-F7), shared by Ask (`/api/ai/chat`) and Agent (`/api/ai/agent`).
@@ -18,6 +19,7 @@ import { AppError } from '../middleware/errorHandler.js';
  */
 
 export const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
+/** The default per-request timeout; the effective one is `GEMINI_TIMEOUT_MS` from the environment (V2-T, src/config/runtime.js). */
 export const GEMINI_TIMEOUT_MS = 30_000;
 const MAX_MODEL_PAGES = 5;
 
@@ -70,7 +72,7 @@ export function createGeminiClient({ baseUrl = GEMINI_API_BASE, fetchImpl = (...
    * One HTTP call. Never throws: `{ ok, status, data, retryAfterS?, reason?, aborted? }`. `status` is 502 for a
    * network failure and 504 for the timeout; `aborted` is set when the caller's `signal` fired.
    */
-  async function request(path, { secret, method = 'GET', body, signal, timeoutMs = GEMINI_TIMEOUT_MS }) {
+  async function request(path, { secret, method = 'GET', body, signal, timeoutMs = runtimeConfig().geminiTimeoutMs }) {
     const controller = new AbortController();
     let timedOut = false;
     const timer = setTimeout(() => { timedOut = true; controller.abort(); }, Math.max(1, timeoutMs));
@@ -268,12 +270,13 @@ export const modelCatalog = createModelCatalog();
 
 /**
  * Assumed requests per minute (Google publishes no fixed numbers; late-2026 reports: Flash-Lite ≈ 15/min,
- * Flash ≈ 5/min). Anything else is treated like Flash.
+ * Flash ≈ 5/min). Anything else is treated like Flash. Overridable with GEMINI_RPM_FLASH_LITE / GEMINI_RPM_OTHER
+ * (V2-T, e.g. for a paid tier).
  */
-export function perMinuteLimit(model) {
+export function perMinuteLimit(model, cfg = runtimeConfig()) {
   const id = String(model || '');
-  if (/flash-lite/.test(id)) return 15;
-  return 5;
+  if (/flash-lite/.test(id)) return cfg.geminiRpmFlashLite;
+  return cfg.geminiRpmOther;
 }
 
 /**

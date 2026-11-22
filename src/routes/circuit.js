@@ -3,6 +3,7 @@ import { protect } from '../middleware/auth.js';
 import { catchAsync, AppError } from '../middleware/errorHandler.js';
 import { extractLimiter, analyzeLimiter, interactiveLimiter, devicesLimiter } from '../middleware/rateLimit.js';
 import { callRunner } from '../services/qiskitRunner.js';
+import { runtimeConfig } from '../config/runtime.js';
 
 /**
  * Circuit endpoints (spec §12). Every route: protect → rate limiter → handler.
@@ -25,8 +26,8 @@ const CIRCUIT_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 const DEVICES_CACHE_MS = 60 * 60 * 1000;   // the curated device list never changes while the runner image is the same
 
-const EXTRACT_TIMEOUT_MS = 8_000;   // runner subprocess limit is 5s
-const ANALYZE_TIMEOUT_MS = 25_000;  // runner subprocess limit is 20s
+// API → runner timeouts: EXTRACT_TIMEOUT_MS (default 8 s; runner limit 5 s) and ANALYZE_TIMEOUT_MS (default 25 s;
+// runner limit 20 s) from the environment since V2-T (src/config/runtime.js).
 
 // ── Validators ──────────────────────────────────────────────────────────────
 
@@ -185,7 +186,7 @@ function requireSweep(body) {
  */
 router.post('/extract', protect, extractLimiter, catchAsync(async (req, res) => {
   const code = requireCode(bodyOf(req));
-  const data = await callRunner('/extract', { code }, { timeoutMs: EXTRACT_TIMEOUT_MS, res });
+  const data = await callRunner('/extract', { code }, { timeoutMs: runtimeConfig().extractTimeoutMs, res });
   res.json(data);
 }));
 
@@ -199,7 +200,7 @@ let devicesInFlight = null;  // the runner call in progress, shared by concurren
 
 router.get('/devices', protect, devicesLimiter, catchAsync(async (req, res) => {
   if (!devicesCache || Date.now() - devicesCache.at > DEVICES_CACHE_MS) {
-    devicesInFlight ??= callRunner('/devices', undefined, { timeoutMs: ANALYZE_TIMEOUT_MS, method: 'GET' })
+    devicesInFlight ??= callRunner('/devices', undefined, { timeoutMs: runtimeConfig().analyzeTimeoutMs, method: 'GET' })
       .then((body) => { devicesCache = { at: Date.now(), body }; return body; })
       .finally(() => { devicesInFlight = null; });
     await devicesInFlight;
@@ -291,7 +292,7 @@ for (const [path, build] of Object.entries(ANALYSIS_ROUTES)) {
     const body = bodyOf(req);
     // Every analysis op accepts `parameterValues` (V2-F4).
     const payload = withParameterValues(build(body), optionalParameterValues(body));
-    const data = await callRunner(path, payload, { timeoutMs: ANALYZE_TIMEOUT_MS, res });
+    const data = await callRunner(path, payload, { timeoutMs: runtimeConfig().analyzeTimeoutMs, res });
     res.json(data);
   }));
 }

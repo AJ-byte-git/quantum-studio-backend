@@ -14,6 +14,7 @@ import progressRouter from "./routes/progress.js";
 import challengesRouter from "./routes/challenges.js";
 import aiRouter from './routes/ai.js';
 import circuitRouter from './routes/circuit.js';
+import { validateRuntimeConfig, describeRuntimeConfig, checkRunnerLayering } from './config/runtime.js';
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -61,6 +62,9 @@ async function start() {
   if (missing.length > 0) {
     throw new Error(`Missing critical environment variables: ${missing.join(', ')}`);
   }
+  // Optional knobs (V2-T): timeouts and Gemini pacing; an invalid value stops the start.
+  const runtime = validateRuntimeConfig();
+  console.log(describeRuntimeConfig(runtime));
 
   // 1. Connect to Redis (sessions use it)
   await connectRedis();
@@ -79,8 +83,14 @@ async function start() {
     res.json({ message: "Quantum Studio Backend API is running", health: "/health" });
   });
 
+  // Unauthenticated. `timeouts` (V2-T): the effective API → runner timeouts, so the extension can warn when
+  // its own (quantumStudio.timeouts.*) are not longer (runner < API < extension).
   app.get("/health", (_req, res) => {
-    res.json({ status: "ok", timestamp: new Date().toISOString() });
+    res.json({
+      status: "ok",
+      timestamp: new Date().toISOString(),
+      timeouts: { extractMs: runtime.extractTimeoutMs, analyzeMs: runtime.analyzeTimeoutMs },
+    });
   });
 
   app.use("/api/auth", authRouter);
@@ -101,6 +111,8 @@ async function start() {
   app.listen(PORT, HOST, () => {
     console.log(`[backend] Server running: http://${HOST}:${PORT}`);
     console.log(`[backend] Keycloak: ${process.env.KEYCLOAK_URL} (Realm: ${process.env.KEYCLOAK_REALM})`);
+    // Runner < API: compare with the runner's own timeouts (its /health). Only logs; never blocks the start.
+    checkRunnerLayering().catch(() => { });
   });
 }
 
